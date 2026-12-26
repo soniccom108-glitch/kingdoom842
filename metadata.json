@@ -1,0 +1,6 @@
+{
+  "name": "مملكة الغذاء POS",
+  "description": "نظام نقاط بيع أوفلاين متكامل للسوبرماركت والبقالات مع إدارة المخزون والديون وقوالب الطباعة الحرارية 80mm و58mm وA4 والتفعيل والورديات.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

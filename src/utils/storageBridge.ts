@@ -1,0 +1,118 @@
+import type { PosAppState } from '../types/pos';
+import { createSeedState, generateBrowserDeviceId } from './seedData';
+
+const STORAGE_KEY = 'mamlakat_al_ghadha_pos_v24';
+
+export interface DesktopBridge {
+  isDesktop?: boolean;
+  loadState?: () => Promise<PosAppState | null>;
+  saveState?: (state: PosAppState) => Promise<void>;
+  getDeviceId?: () => Promise<string>;
+  printReceipt?: (options: { template: '80mm' | '58mm' | 'a4'; html?: string; rawEscPosBase64?: string }) => Promise<boolean>;
+}
+
+declare global {
+  interface Window {
+    desktopAPI?: DesktopBridge;
+  }
+}
+
+export function isElectronDesktop(): boolean {
+  return Boolean(window.desktopAPI?.isDesktop);
+}
+
+export async function loadInitialPosState(): Promise<PosAppState> {
+  // 1. Native Windows Desktop SQLite bridge (when wrapped via Electron/Tauri/WebView2)
+  if (window.desktopAPI?.loadState) {
+    try {
+      const nativeState = await window.desktopAPI.loadState();
+      if (nativeState && Array.isArray(nativeState.products)) {
+        return nativeState;
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+
+  // 2. Offline-first browser localStorage
+  let localState: PosAppState | null = null;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as PosAppState;
+      if (parsed && Array.isArray(parsed.products)) {
+        localState = parsed;
+      }
+    }
+  } catch {
+    localState = null;
+  }
+
+  if (localState) {
+    // Ensure deviceId comes from hardware bridge if running on desktop
+    if (window.desktopAPI?.getDeviceId) {
+      try {
+        const hwId = await window.desktopAPI.getDeviceId();
+        if (hwId) localState.deviceId = hwId;
+      } catch {
+        // Keep stored deviceId
+      }
+    }
+    return localState;
+  }
+
+  // 3. Server backup state if localStorage is empty
+  try {
+    const res = await fetch('/api/store/state');
+    if (res.ok) {
+      const data = (await res.json()) as { state?: PosAppState | null };
+      if (data.state && Array.isArray(data.state.products)) {
+        savePosStateLocal(data.state);
+        return data.state;
+      }
+    }
+  } catch {
+    // Offline mode — fall back to seed
+  }
+
+  let deviceId = generateBrowserDeviceId();
+  if (window.desktopAPI?.getDeviceId) {
+    try {
+      deviceId = (await window.desktopAPI.getDeviceId()) || deviceId;
+    } catch {
+      // Ignore
+    }
+  }
+
+  const seeded = createSeedState(deviceId);
+  savePosStateLocal(seeded);
+  return seeded;
+}
+
+export function savePosStateLocal(state: PosAppState): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota issues gracefully
+  }
+
+  if (window.desktopAPI?.saveState) {
+    window.desktopAPI.saveState(state).catch(() => {});
+  }
+}
+
+let syncTimer: number | null = null;
+export function scheduleServerSync(state: PosAppState): void {
+  if (syncTimer !== null) {
+    window.clearTimeout(syncTimer);
+  }
+  syncTimer = window.setTimeout(() => {
+    fetch('/api/store/state', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state }),
+    }).catch(() => {
+      // Offline-first: ignore sync error silently
+    });
+  }, 600);
+}

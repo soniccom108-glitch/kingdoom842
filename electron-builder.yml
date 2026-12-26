@@ -1,18 +1,21 @@
 appId: com.mamlakatalghadha.pos
 productName: Mamlakat Al-Ghadha POS
 copyright: Copyright © 2026 Mamlakat Al-Ghadha POS
+asar: true
 directories:
   output: release
 files:
   - dist/**/*
   - desktop/**/*
   - package.json
+  - "!node_modules/**/*"
 extraMetadata:
   name: mamlakat-al-ghadha-pos
   version: 2.4.0
   main: desktop/main.cjs
 win:
   icon: desktop/icon.png
+  signAndEditExecutable: false
   target:
     - target: nsis
       arch:

@@ -1,0 +1,32 @@
+appId: com.mamlakatalghadha.pos
+productName: Mamlakat Al-Ghadha POS
+copyright: Copyright © 2026 Mamlakat Al-Ghadha POS
+directories:
+  output: release
+files:
+  - dist/**/*
+  - desktop/**/*
+  - package.json
+extraMetadata:
+  name: mamlakat-al-ghadha-pos
+  version: 2.4.0
+  main: desktop/main.cjs
+win:
+  icon: desktop/icon.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: مملكة الغذاء POS
+  artifactName: Mamlakat-Al-Ghadha-POS-Setup-${version}.${ext}
+portable:
+  artifactName: Mamlakat-Al-Ghadha-POS-Portable-${version}.${ext}

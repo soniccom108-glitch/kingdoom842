@@ -11,20 +11,20 @@ const {
   buildDrawerKickBuffer,
   sendTcpPrint,
 } = require('./escpos.cjs');
+const {
+  normalizeDeviceId,
+  parsePublicKey,
+  verifySignedLicense,
+} = require('./license-crypto.cjs');
 
 // Persistent AppData directory: %APPDATA%\MamlakatAlGhadhaPOS
 const APPDATA_DIR = path.join(app.getPath('appData'), 'MamlakatAlGhadhaPOS');
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
+const APP_CONFIG_FILE = path.join(__dirname, 'app-config.json');
+const PUBLIC_KEY_FILE = path.join(__dirname, 'license-public.pem');
 
 // In-memory session signing secret (per app launch)
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-
-const PLAN_DAYS = {
-  weekly: 7,
-  monthly: 30,
-  yearly: 365,
-  lifetime: null,
-};
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -120,14 +120,6 @@ function timingSafeStringEqual(a, b) {
   return crypto.timingSafeEqual(ha, hb);
 }
 
-function hasEnvVendorCreds() {
-  return Boolean(
-    process.env.VENDOR_USERNAME &&
-      process.env.VENDOR_USERNAME.trim() &&
-      process.env.VENDOR_PASSWORD
-  );
-}
-
 function isSafeHttpUrl(urlStr) {
   if (!urlStr || typeof urlStr !== 'string') return false;
   try {
@@ -138,31 +130,45 @@ function isSafeHttpUrl(urlStr) {
   }
 }
 
-function getLicenseServerUrl() {
-  const envUrl = process.env.LICENSE_SERVER_URL;
-  if (envUrl && isSafeHttpUrl(envUrl)) return envUrl.trim().replace(/\/+$/, '');
-  const cfg = db ? db.getConfig() : {};
-  if (cfg.licenseServerUrl && isSafeHttpUrl(cfg.licenseServerUrl)) {
-    return cfg.licenseServerUrl.trim().replace(/\/+$/, '');
+function readBuildConfig() {
+  let fileCfg = {};
+  try {
+    if (fs.existsSync(APP_CONFIG_FILE)) {
+      fileCfg = JSON.parse(fs.readFileSync(APP_CONFIG_FILE, 'utf8'));
+    }
+  } catch {
+    fileCfg = {};
   }
-  return '';
+
+  let filePubKey = '';
+  try {
+    if (fs.existsSync(PUBLIC_KEY_FILE)) {
+      filePubKey = fs.readFileSync(PUBLIC_KEY_FILE, 'utf8').trim();
+    }
+  } catch {
+    filePubKey = '';
+  }
+
+  const supportWhatsapp = String(process.env.SUPPORT_WHATSAPP || fileCfg.supportWhatsapp || '')
+    .replace(/[^\d]/g, '')
+    .slice(0, 20);
+  const rawServerUrl = String(process.env.LICENSE_SERVER_URL || fileCfg.licenseServerUrl || '').trim();
+  const licenseServerUrl = isSafeHttpUrl(rawServerUrl) ? rawServerUrl.replace(/\/+$/, '') : '';
+  const licensePublicKey = String(
+    process.env.LICENSE_PUBLIC_KEY || filePubKey || fileCfg.licensePublicKey || ''
+  ).trim();
+
+  return { supportWhatsapp, licenseServerUrl, licensePublicKey };
 }
 
-function getSupportWhatsapp() {
-  const envWa = process.env.SUPPORT_WHATSAPP;
-  if (envWa && typeof envWa === 'string') return envWa.replace(/[^\d]/g, '');
-  const cfg = db ? db.getConfig() : {};
-  return typeof cfg.supportWhatsapp === 'string' ? cfg.supportWhatsapp.replace(/[^\d]/g, '') : '';
-}
-
-function signToken(role, sub, ttlSeconds = 60 * 60 * 12) {
-  const payload = { role, sub, exp: Math.floor(Date.now() / 1000) + ttlSeconds };
+function signToken(sub, ttlSeconds = 60 * 60 * 12) {
+  const payload = { role: 'owner', sub, exp: Math.floor(Date.now() / 1000) + ttlSeconds };
   const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
   return `${body}.${sig}`;
 }
 
-function verifyToken(token, expectedRole) {
+function verifyToken(token) {
   try {
     const parts = token.split('.');
     if (parts.length !== 2) return null;
@@ -170,7 +176,7 @@ function verifyToken(token, expectedRole) {
     const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
     if (!timingSafeStringEqual(sig, expectedSig)) return null;
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
-    if (payload.role !== expectedRole) return null;
+    if (payload.role !== 'owner') return null;
     if (typeof payload.exp !== 'number' || payload.exp < Math.floor(Date.now() / 1000)) return null;
     return payload;
   } catch {
@@ -184,33 +190,10 @@ function extractBearer(req) {
   return auth.slice(7).trim() || null;
 }
 
-function requireRole(req, expectedRole) {
+function requireOwner(req) {
   const token = extractBearer(req);
   if (!token) return false;
-  return Boolean(verifyToken(token, expectedRole));
-}
-
-function normalizeDeviceId(input) {
-  if (typeof input !== 'string') return '';
-  return input.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 40);
-}
-
-function computeLicenseStatus(record) {
-  if (record.status === 'revoked') return 'revoked';
-  if (record.expiresAt && new Date(record.expiresAt).getTime() < Date.now()) return 'expired';
-  return 'active';
-}
-
-function generateLicenseCode(deviceId, plan) {
-  const prefixMap = { weekly: 'W', monthly: 'M', yearly: 'Y', lifetime: 'L' };
-  const nonce = crypto.randomBytes(3).toString('hex').toUpperCase();
-  const sig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(`${deviceId}:${plan}:${nonce}`)
-    .digest('hex')
-    .slice(0, 8)
-    .toUpperCase();
-  return `MG-${prefixMap[plan]}-${nonce.slice(0, 4)}-${sig.slice(0, 4)}-${sig.slice(4, 8)}`;
+  return Boolean(verifyToken(token));
 }
 
 function sendJson(res, status, data) {
@@ -255,10 +238,19 @@ async function handleApiRequest(req, res, parsedUrl) {
     return sendJson(res, 200, { ok: true, version: '2.4', desktop: true, storage: 'sqlite' });
   }
 
+  // Explicitly block vendor panel & local license generation in customer desktop builds
+  if (pathname.startsWith('/api/auth/vendor') || pathname.startsWith('/api/vendor')) {
+    return sendJson(res, 403, {
+      error: 'تم إغلاق لوحة مالك التطبيق في نسخة العملاء. يتم التفعيل عبر كود موقّع رقمياً فقط.',
+    });
+  }
+
   if (method === 'GET' && pathname === '/api/config/public') {
+    const cfg = readBuildConfig();
     return sendJson(res, 200, {
-      supportWhatsapp: getSupportWhatsapp(),
-      licenseServerConfigured: Boolean(getLicenseServerUrl()),
+      supportWhatsapp: cfg.supportWhatsapp,
+      licenseServerConfigured: Boolean(cfg.licenseServerUrl),
+      licensePublicKeyConfigured: Boolean(parsePublicKey(cfg.licensePublicKey)),
       storageEngine: 'sqlite',
     });
   }
@@ -267,8 +259,7 @@ async function handleApiRequest(req, res, parsedUrl) {
     const store = db.loadAuthStore();
     return sendJson(res, 200, {
       ownerConfigured: Boolean(store.ownerPassword),
-      vendorConfigured: hasEnvVendorCreds() || Boolean(store.vendorAccount),
-      vendorUsesEnv: hasEnvVendorCreds(),
+      vendorLocked: true,
     });
   }
 
@@ -291,7 +282,7 @@ async function handleApiRequest(req, res, parsedUrl) {
     if (store.ownerPassword) return sendJson(res, 409, { error: 'تم إعداد كلمة مرور مالك المحل مسبقاً' });
     store.ownerPassword = hashPassword(password);
     db.saveAuthStore(store);
-    return sendJson(res, 200, { token: signToken('owner', 'store-owner'), ownerConfigured: true });
+    return sendJson(res, 200, { token: signToken('store-owner'), ownerConfigured: true });
   }
 
   if (method === 'POST' && pathname === '/api/auth/owner/login') {
@@ -299,11 +290,11 @@ async function handleApiRequest(req, res, parsedUrl) {
     const store = db.loadAuthStore();
     if (!store.ownerPassword) return sendJson(res, 400, { error: 'لم يتم تعيين كلمة مرور مالك المحل بعد' });
     if (!verifyPassword(password, store.ownerPassword)) return sendJson(res, 401, { error: 'كلمة المرور غير صحيحة' });
-    return sendJson(res, 200, { token: signToken('owner', 'store-owner') });
+    return sendJson(res, 200, { token: signToken('store-owner') });
   }
 
   if (method === 'POST' && pathname === '/api/auth/owner/change') {
-    if (!requireRole(req, 'owner')) return sendJson(res, 401, { error: 'Authentication required' });
+    if (!requireOwner(req)) return sendJson(res, 401, { error: 'Authentication required' });
     const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
     const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
     const confirmPassword = typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
@@ -318,77 +309,17 @@ async function handleApiRequest(req, res, parsedUrl) {
     return sendJson(res, 200, { ok: true });
   }
 
-  // Vendor Auth
-  if (method === 'POST' && pathname === '/api/auth/vendor/setup') {
-    if (hasEnvVendorCreds()) return sendJson(res, 409, { error: 'حساب مالك التطبيق مُعد مسبقاً عبر متغيرات البيئة' });
-    const username = typeof body.username === 'string' ? body.username.trim() : '';
-    const password = typeof body.password === 'string' ? body.password : '';
-    const confirm = typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
-    if (username.length < 3) return sendJson(res, 400, { error: 'اسم المستخدم يجب أن يكون 3 أحرف على الأقل' });
-    if (password.length < 4) return sendJson(res, 400, { error: 'كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل' });
-    if (password !== confirm) return sendJson(res, 400, { error: 'كلمتا المرور غير متطابقتين' });
-    const store = db.loadAuthStore();
-    if (store.vendorAccount) return sendJson(res, 409, { error: 'تم إعداد حساب مالك التطبيق مسبقاً' });
-    store.vendorAccount = { username, password: hashPassword(password) };
-    db.saveAuthStore(store);
-    return sendJson(res, 200, { token: signToken('vendor', username), username });
-  }
-
-  if (method === 'POST' && pathname === '/api/auth/vendor/login') {
-    const username = typeof body.username === 'string' ? body.username.trim() : '';
-    const password = typeof body.password === 'string' ? body.password : '';
-    if (hasEnvVendorCreds()) {
-      const envUser = process.env.VENDOR_USERNAME.trim();
-      const envPass = process.env.VENDOR_PASSWORD;
-      if (timingSafeStringEqual(username, envUser) && timingSafeStringEqual(password, envPass)) {
-        return sendJson(res, 200, { token: signToken('vendor', envUser), username: envUser });
-      }
-      return sendJson(res, 401, { error: 'بيانات دخول مالك التطبيق غير صحيحة' });
-    }
-    const store = db.loadAuthStore();
-    if (!store.vendorAccount) return sendJson(res, 400, { error: 'يرجى إعداد حساب مالك التطبيق أولاً' });
-    if (
-      !timingSafeStringEqual(username, store.vendorAccount.username) ||
-      !verifyPassword(password, store.vendorAccount.password)
-    ) {
-      return sendJson(res, 401, { error: 'بيانات دخول مالك التطبيق غير صحيحة' });
-    }
-    return sendJson(res, 200, {
-      token: signToken('vendor', store.vendorAccount.username),
-      username: store.vendorAccount.username,
-    });
-  }
-
-  // Vendor Config (Support WhatsApp + Remote License Server URL)
-  if (method === 'GET' && pathname === '/api/vendor/config') {
-    if (!requireRole(req, 'vendor')) return sendJson(res, 401, { error: 'Authentication required' });
-    return sendJson(res, 200, {
-      supportWhatsapp: getSupportWhatsapp(),
-      licenseServerUrl: getLicenseServerUrl(),
-    });
-  }
-
-  if (method === 'PUT' && pathname === '/api/vendor/config') {
-    if (!requireRole(req, 'vendor')) return sendJson(res, 401, { error: 'Authentication required' });
-    const supportWhatsapp =
-      typeof body.supportWhatsapp === 'string' ? body.supportWhatsapp.replace(/[^\d]/g, '').slice(0, 20) : '';
-    const rawUrl = typeof body.licenseServerUrl === 'string' ? body.licenseServerUrl.trim() : '';
-    if (rawUrl && !isSafeHttpUrl(rawUrl)) {
-      return sendJson(res, 400, { error: 'رابط خادم التراخيص يجب أن يبدأ بـ https:// أو http://' });
-    }
-    db.saveConfig({ supportWhatsapp, licenseServerUrl: rawUrl });
-    return sendJson(res, 200, { ok: true, supportWhatsapp, licenseServerUrl: rawUrl });
-  }
-
-  // License status (remote server when configured, SQLite fallback offline)
+  // Signed offline license status (strict Ed25519 re-verification or central server)
   if (method === 'GET' && pathname === '/api/license/status') {
-    const deviceId = normalizeDeviceId(parsedUrl.searchParams.get('deviceId') || '');
-    const remoteUrl = getLicenseServerUrl();
-    if (remoteUrl && deviceId) {
+    const deviceId = normalizeDeviceId(parsedUrl.searchParams.get('deviceId') || '') || getHardwareDeviceId();
+    const cfg = readBuildConfig();
+
+    if (cfg.licenseServerUrl && deviceId) {
       try {
-        const resp = await fetch(`${remoteUrl}/api/license/status?deviceId=${encodeURIComponent(deviceId)}`, {
-          signal: AbortSignal.timeout(4000),
-        });
+        const resp = await fetch(
+          `${cfg.licenseServerUrl}/api/license/status?deviceId=${encodeURIComponent(deviceId)}`,
+          { signal: AbortSignal.timeout(4000) }
+        );
         if (resp.ok) {
           const remoteData = await resp.json();
           if (remoteData && remoteData.status) {
@@ -399,32 +330,54 @@ async function handleApiRequest(req, res, parsedUrl) {
         }
       } catch {
         const cached = db.getKv(`cached_license_${deviceId}`, null);
-        if (cached) return sendJson(res, 200, cached);
+        if (cached && cached.status) return sendJson(res, 200, cached);
       }
     }
 
-    const store = db.loadAuthStore();
-    const licenseId = deviceId ? store.activeDeviceLicenses[deviceId] : null;
-    const record = licenseId ? store.licenses.find((l) => l.id === licenseId) : null;
-    if (!record) return sendJson(res, 200, { status: 'trial', plan: null, expiresAt: null, code: null });
-    return sendJson(res, 200, {
-      status: computeLicenseStatus(record),
-      plan: record.plan,
-      expiresAt: record.expiresAt,
-      code: record.code,
-      customerName: record.customerName,
+    const saved = db.getKv(`signed_license_${deviceId}`, null);
+    if (!saved || !saved.code) {
+      return sendJson(res, 200, { status: 'trial', plan: null, expiresAt: null, code: null });
+    }
+
+    const lastVerifiedMs = Date.parse(saved.lastVerifiedAt || '') || 0;
+    const nowMs = Date.now();
+    const verified = verifySignedLicense({
+      code: saved.code,
+      expectedDeviceId: deviceId,
+      publicKeyInput: cfg.licensePublicKey,
+      nowMs,
+      lastVerifiedAtMs: lastVerifiedMs,
     });
+
+    if (!verified.ok) {
+      if (verified.status === 'expired' && verified.license) {
+        return sendJson(res, 200, verified.license);
+      }
+      return sendJson(res, 200, { status: 'trial', plan: null, expiresAt: null, code: null });
+    }
+
+    if (nowMs > lastVerifiedMs) {
+      db.setKv(`signed_license_${deviceId}`, {
+        code: saved.code,
+        deviceId,
+        activatedAt: saved.activatedAt || new Date(nowMs).toISOString(),
+        lastVerifiedAt: new Date(nowMs).toISOString(),
+      });
+      db.flush();
+    }
+
+    return sendJson(res, 200, verified.license);
   }
 
   if (method === 'POST' && pathname === '/api/license/activate') {
-    const deviceId = normalizeDeviceId(body.deviceId);
-    const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
-    if (!deviceId || !code) return sendJson(res, 400, { error: 'يرجى إدخال كود التفعيل مع توفر معرّف الجهاز' });
+    const deviceId = getHardwareDeviceId();
+    const code = typeof body.code === 'string' ? body.code.trim().replace(/\s+/g, '') : '';
+    if (!code) return sendJson(res, 400, { error: 'يرجى إدخال كود التفعيل الموقّع' });
 
-    const remoteUrl = getLicenseServerUrl();
-    if (remoteUrl) {
+    const cfg = readBuildConfig();
+    if (cfg.licenseServerUrl) {
       try {
-        const resp = await fetch(`${remoteUrl}/api/license/activate`, {
+        const resp = await fetch(`${cfg.licenseServerUrl}/api/license/activate`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ deviceId, code }),
@@ -441,96 +394,30 @@ async function handleApiRequest(req, res, parsedUrl) {
       }
     }
 
-    const store = db.loadAuthStore();
-    const record = store.licenses.find((l) => l.code.toUpperCase() === code);
-    if (!record) return sendJson(res, 404, { error: 'كود التفعيل غير صالح أو غير مسجّل' });
-    if (record.deviceId !== deviceId) return sendJson(res, 403, { error: 'هذا الكود مرتبط بمعرّف جهاز آخر' });
-    const currentStatus = computeLicenseStatus(record);
-    if (currentStatus === 'revoked') return sendJson(res, 403, { error: 'تم إلغاء هذا الترخيص من قِبل مالك التطبيق' });
-    if (currentStatus === 'expired') return sendJson(res, 403, { error: 'انتهت صلاحية هذا الترخيص، يرجى التجديد' });
-    record.activatedAt = new Date().toISOString();
-    store.activeDeviceLicenses[deviceId] = record.id;
-    db.saveAuthStore(store);
-    return sendJson(res, 200, {
-      ok: true,
-      license: {
-        status: 'active',
-        plan: record.plan,
-        expiresAt: record.expiresAt,
-        code: record.code,
-        customerName: record.customerName,
-      },
+    const prev = db.getKv(`signed_license_${deviceId}`, null);
+    const lastVerifiedMs = prev ? Date.parse(prev.lastVerifiedAt || '') || 0 : 0;
+    const nowMs = Date.now();
+    const verified = verifySignedLicense({
+      code,
+      expectedDeviceId: deviceId,
+      publicKeyInput: cfg.licensePublicKey,
+      nowMs,
+      lastVerifiedAtMs: lastVerifiedMs,
     });
-  }
 
-  // Vendor License Management
-  if (pathname === '/api/vendor/licenses' && method === 'GET') {
-    if (!requireRole(req, 'vendor')) return sendJson(res, 401, { error: 'Authentication required' });
-    const store = db.loadAuthStore();
-    const list = store.licenses
-      .map((item) => ({ ...item, status: computeLicenseStatus(item) }))
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    return sendJson(res, 200, { licenses: list });
-  }
+    if (!verified.ok) {
+      return sendJson(res, verified.httpStatus, { error: verified.error || 'كود التفعيل غير صالح' });
+    }
 
-  if (pathname === '/api/vendor/licenses' && method === 'POST') {
-    if (!requireRole(req, 'vendor')) return sendJson(res, 401, { error: 'Authentication required' });
-    const deviceId = normalizeDeviceId(body.deviceId);
-    const plan = body.plan;
-    const customerName =
-      typeof body.customerName === 'string' && body.customerName.trim()
-        ? body.customerName.trim().slice(0, 80)
-        : 'عميل مملكة الغذاء';
-    if (!deviceId || deviceId.length < 4) return sendJson(res, 400, { error: 'يرجى إدخال معرّف جهاز صحيح' });
-    if (!(plan in PLAN_DAYS)) return sendJson(res, 400, { error: 'نوع الباقة غير صحيح' });
-    const days = PLAN_DAYS[plan];
-    const record = {
-      id: `lic_${crypto.randomBytes(6).toString('hex')}`,
-      code: generateLicenseCode(deviceId, plan),
+    db.setKv(`signed_license_${deviceId}`, {
+      code,
       deviceId,
-      plan,
-      customerName,
-      status: 'active',
-      createdAt: new Date().toISOString(),
-      expiresAt: days === null ? null : new Date(Date.now() + days * 86400000).toISOString(),
-      activatedAt: null,
-      revokedAt: null,
-    };
-    const store = db.loadAuthStore();
-    store.licenses.unshift(record);
-    db.saveAuthStore(store);
-    return sendJson(res, 201, { license: record });
-  }
+      activatedAt: new Date(nowMs).toISOString(),
+      lastVerifiedAt: new Date(Math.max(nowMs, lastVerifiedMs)).toISOString(),
+    });
+    db.flush();
 
-  const extendMatch = pathname.match(/^\/api\/vendor\/licenses\/([^/]+)\/extend$/);
-  if (extendMatch && method === 'POST') {
-    if (!requireRole(req, 'vendor')) return sendJson(res, 401, { error: 'Authentication required' });
-    const id = decodeURIComponent(extendMatch[1]);
-    const store = db.loadAuthStore();
-    const record = store.licenses.find((l) => l.id === id);
-    if (!record) return sendJson(res, 404, { error: 'الترخيص غير موجود' });
-    if (record.plan === 'lifetime') return sendJson(res, 400, { error: 'الباقة مدى الحياة لا تحتاج إلى تمديد' });
-    const baseMs =
-      record.expiresAt && new Date(record.expiresAt).getTime() > Date.now()
-        ? new Date(record.expiresAt).getTime()
-        : Date.now();
-    record.expiresAt = new Date(baseMs + 30 * 86400000).toISOString();
-    if (record.status !== 'revoked') record.status = 'active';
-    db.saveAuthStore(store);
-    return sendJson(res, 200, { license: { ...record, status: computeLicenseStatus(record) } });
-  }
-
-  const revokeMatch = pathname.match(/^\/api\/vendor\/licenses\/([^/]+)\/revoke$/);
-  if (revokeMatch && method === 'POST') {
-    if (!requireRole(req, 'vendor')) return sendJson(res, 401, { error: 'Authentication required' });
-    const id = decodeURIComponent(revokeMatch[1]);
-    const store = db.loadAuthStore();
-    const record = store.licenses.find((l) => l.id === id);
-    if (!record) return sendJson(res, 404, { error: 'الترخيص غير موجود' });
-    record.status = 'revoked';
-    record.revokedAt = new Date().toISOString();
-    db.saveAuthStore(store);
-    return sendJson(res, 200, { license: record });
+    return sendJson(res, 200, { ok: true, license: verified.license });
   }
 
   // SQLite state sync
@@ -625,7 +512,6 @@ ipcMain.handle('pos:print-receipt', async (event, options) => {
   const settings = (options && options.settings) || {};
   const sale = (options && options.sale) || null;
 
-  // Direct ESC/POS TCP/9100 thermal printer
   if (mode === 'escpos_network') {
     const buf = buildReceiptBuffer({
       sale,
@@ -641,7 +527,6 @@ ipcMain.handle('pos:print-receipt', async (event, options) => {
     return true;
   }
 
-  // Windows Spooler (silent or interactive dialog)
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win) return false;
   return new Promise((resolve) => {

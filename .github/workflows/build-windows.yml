@@ -24,7 +24,25 @@ jobs:
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Run unit tests
-        run: npx tsx --test src/utils/posMath.test.ts
+        run: |
+          npx tsx --test src/utils/posMath.test.ts
+          node --test desktop/license-crypto.test.cjs
+
+      - name: Inject public app configuration (if set in GitHub Secrets/Vars)
+        env:
+          LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
+          SUPPORT_WHATSAPP: ${{ vars.SUPPORT_WHATSAPP || secrets.SUPPORT_WHATSAPP }}
+          LICENSE_SERVER_URL: ${{ vars.LICENSE_SERVER_URL || secrets.LICENSE_SERVER_URL }}
+        run: |
+          node -e "
+            const fs = require('fs');
+            const p = 'desktop/app-config.json';
+            const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
+            if (process.env.LICENSE_PUBLIC_KEY) cfg.licensePublicKey = process.env.LICENSE_PUBLIC_KEY.trim();
+            if (process.env.SUPPORT_WHATSAPP) cfg.supportWhatsapp = process.env.SUPPORT_WHATSAPP.replace(/[^\d]/g, '').slice(0, 20);
+            if (process.env.LICENSE_SERVER_URL) cfg.licenseServerUrl = process.env.LICENSE_SERVER_URL.trim();
+            fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+          "
 
       - name: Type-check and build web UI
         run: |

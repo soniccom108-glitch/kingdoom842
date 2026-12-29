@@ -1,6 +1,6 @@
 export type ThemeMode = 'dark' | 'light';
 export type StoreRole = 'cashier' | 'owner';
-export type TabId = 'pos' | 'inventory' | 'receipt' | 'reports' | 'plans' | 'vendor';
+export type TabId = 'pos' | 'inventory' | 'receipt' | 'reports' | 'plans';
 export type PaymentMode = 'cash' | 'credit';
 export type ReceiptTemplate = '80mm' | '58mm' | 'a4';
 export type PrinterMode = 'spooler' | 'silent' | 'escpos_network';
@@ -145,6 +145,7 @@ export interface VendorLicenseRecord {
 export interface PublicAppConfig {
   supportWhatsapp: string;
   licenseServerConfigured: boolean;
+  licensePublicKeyConfigured?: boolean;
   storageEngine?: string;
 }
 

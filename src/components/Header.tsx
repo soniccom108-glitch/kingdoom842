@@ -5,7 +5,6 @@ import {
   Receipt,
   BarChart3,
   Gem,
-  Crown,
   Store,
   Lock,
   Sun,
@@ -26,9 +25,6 @@ interface HeaderProps {
   onToggleTheme: () => void;
   onOpenRoleModal: () => void;
   license: LicenseStatus;
-  vendorUnlocked: boolean;
-  onSecretTap: () => void;
-  secretTapProgress: number;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -39,9 +35,6 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleTheme,
   onOpenRoleModal,
   license,
-  vendorUnlocked,
-  onSecretTap,
-  secretTapProgress,
 }) => {
   const remainingDays = daysUntil(license.expiresAt);
   const licenseBadgeText =
@@ -62,7 +55,7 @@ export const Header: React.FC<HeaderProps> = ({
       ? { bg: 'var(--danger-soft)', color: 'var(--danger)', border: 'var(--danger)' }
       : { bg: 'var(--warning-soft)', color: 'var(--warning)', border: 'var(--warning)' };
 
-  const tabs: Array<{ id: TabId; label: string; icon: React.ReactNode; locked?: boolean; hidden?: boolean }> = [
+  const tabs: Array<{ id: TabId; label: string; icon: React.ReactNode; locked?: boolean }> = [
     { id: 'pos', label: 'الكاشير', icon: <ShoppingCart className="w-4 h-4" /> },
     { id: 'inventory', label: 'المخزون والديون', icon: <Package className="w-4 h-4" /> },
     { id: 'receipt', label: 'قوالب الفاتورة', icon: <Receipt className="w-4 h-4" /> },
@@ -73,12 +66,6 @@ export const Header: React.FC<HeaderProps> = ({
       locked: role !== 'owner',
     },
     { id: 'plans', label: 'الباقات والتفعيل', icon: <Gem className="w-4 h-4" /> },
-    {
-      id: 'vendor',
-      label: 'لوحة مالك التطبيق',
-      icon: <Crown className="w-4 h-4" />,
-      hidden: !vendorUnlocked,
-    },
   ];
 
   return (
@@ -92,49 +79,30 @@ export const Header: React.FC<HeaderProps> = ({
       <div className="max-w-[1600px] mx-auto px-4 lg:px-6">
         {/* Top Row */}
         <div className="flex flex-wrap items-center justify-between gap-3 py-3">
-          {/* Start (Right in RTL): Secret 8-tap Logo + Title + v2.4 + 3 Badges */}
+          {/* Start (Right in RTL): Brand Logo + Title + v2.4 + 3 Badges */}
           <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={onSecretTap}
+            <div
               aria-label="شعار مملكة الغذاء POS"
-              title="مملكة الغذاء POS"
-              className="btn-accent relative flex h-11 w-11 items-center justify-center rounded-xl shrink-0 cursor-pointer shadow-sm"
+              className="btn-accent relative flex h-11 w-11 items-center justify-center rounded-xl shrink-0 shadow-sm"
             >
               <Store className="w-5 h-5" />
-              {secretTapProgress > 0 && secretTapProgress < 8 && (
-                <span
-                  aria-hidden="true"
-                  className="absolute -bottom-1 -left-1 h-4 min-w-4 px-1 rounded-full text-[10px] font-extrabold flex items-center justify-center border"
-                  style={{
-                    backgroundColor: 'var(--bg-surface)',
-                    color: 'var(--accent)',
-                    borderColor: 'var(--accent)',
-                  }}
-                >
-                  {secretTapProgress}
-                </span>
-              )}
-            </button>
+            </div>
 
             <div className="flex flex-col gap-1">
               <div className="flex items-center gap-2">
                 <h1 className="text-lg font-extrabold tracking-tight leading-none">
                   مملكة الغذاء <span style={{ color: 'var(--accent)' }}>POS</span>
                 </h1>
-                <button
-                  type="button"
-                  onClick={onSecretTap}
-                  className="rounded-md px-2 py-0.5 text-[11px] font-extrabold border cursor-pointer tabular-nums transition-colors"
+                <span
+                  className="rounded-md px-2 py-0.5 text-[11px] font-extrabold border tabular-nums"
                   style={{
                     backgroundColor: 'var(--accent-soft)',
                     color: 'var(--accent)',
                     borderColor: 'color-mix(in srgb, var(--accent) 40%, transparent)',
                   }}
-                  aria-label="إصدار التطبيق v2.4"
                 >
                   v2.4
-                </button>
+                </span>
               </div>
 
               {/* 3 Status Badges */}
@@ -223,35 +191,33 @@ export const Header: React.FC<HeaderProps> = ({
           className="flex items-center gap-1.5 overflow-x-auto pb-2.5 pt-1 border-t"
           style={{ borderColor: 'var(--border-color)' }}
         >
-          {tabs
-            .filter((t) => !t.hidden)
-            .map((tab) => {
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => onSelectTab(tab.id)}
-                  aria-current={isActive ? 'page' : undefined}
-                  className={`inline-flex items-center gap-2 whitespace-nowrap rounded-xl px-3.5 py-2 text-sm font-bold cursor-pointer transition-all shrink-0 ${
-                    isActive ? 'btn-accent shadow-sm' : 'border border-transparent hover:bg-[var(--bg-surface-hover)]'
-                  }`}
-                  style={
-                    isActive
-                      ? undefined
-                      : {
-                          color: 'var(--text-secondary)',
-                        }
-                  }
-                >
-                  {tab.icon}
-                  <span>{tab.label}</span>
-                  {tab.locked && (
-                    <Lock className="w-3.5 h-3.5 opacity-70" aria-hidden="true" />
-                  )}
-                </button>
-              );
-            })}
+          {tabs.map((tab) => {
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => onSelectTab(tab.id)}
+                aria-current={isActive ? 'page' : undefined}
+                className={`inline-flex items-center gap-2 whitespace-nowrap rounded-xl px-3.5 py-2 text-sm font-bold cursor-pointer transition-all shrink-0 ${
+                  isActive ? 'btn-accent shadow-sm' : 'border border-transparent hover:bg-[var(--bg-surface-hover)]'
+                }`}
+                style={
+                  isActive
+                    ? undefined
+                    : {
+                        color: 'var(--text-secondary)',
+                      }
+                }
+              >
+                {tab.icon}
+                <span>{tab.label}</span>
+                {tab.locked && (
+                  <Lock className="w-3.5 h-3.5 opacity-70" aria-hidden="true" />
+                )}
+              </button>
+            );
+          })}
         </nav>
       </div>
     </header>

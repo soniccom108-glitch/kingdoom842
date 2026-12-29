@@ -11,6 +11,8 @@ files:
   - "!node_modules/**/*"
   - node_modules/sql.js/dist/**/*
   - node_modules/sql.js/package.json
+  - "!vendor-keygen/**/*"
+  - "!**/*-private.pem"
 extraMetadata:
   name: mamlakat-al-ghadha-pos
   version: 2.4.0

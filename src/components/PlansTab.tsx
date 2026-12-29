@@ -15,6 +15,8 @@ interface PlansTabProps {
   deviceId: string;
   license: LicenseStatus;
   supportWhatsapp: string;
+  licensePublicKeyConfigured: boolean;
+  licenseServerConfigured: boolean;
   onActivateCode: (code: string) => Promise<void>;
   onCopyText: (text: string, label: string) => void;
 }
@@ -62,6 +64,8 @@ export const PlansTab: React.FC<PlansTabProps> = ({
   deviceId,
   license,
   supportWhatsapp,
+  licensePublicKeyConfigured,
+  licenseServerConfigured,
   onActivateCode,
   onCopyText,
 }) => {
@@ -78,7 +82,7 @@ export const PlansTab: React.FC<PlansTabProps> = ({
 
   const handleActivate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = codeInput.trim();
+    const cleaned = codeInput.trim().replace(/\s+/g, '');
     if (!cleaned) return;
     setSubmitting(true);
     try {
@@ -92,8 +96,43 @@ export const PlansTab: React.FC<PlansTabProps> = ({
   const waMessage = `مرحباً، أرغب في تفعيل تطبيق مملكة الغذاء POS v2.4.\nالباقة المختارة: ${getPlanLabel(selectedPlan)}\nمعرّف الجهاز (Device ID): ${deviceId}`;
   const waUrl = buildWhatsAppUrl(supportWhatsapp, waMessage);
 
+  const badgeTone =
+    license.status === 'active'
+      ? {
+          bg: 'var(--success-soft)',
+          color: 'var(--success)',
+          border: 'color-mix(in srgb, var(--success) 35%, transparent)',
+          text: `مفعّل (${getPlanLabel(license.plan).split(' ')[0]})`,
+        }
+      : license.status === 'expired' || license.status === 'revoked'
+      ? {
+          bg: 'var(--danger-soft)',
+          color: 'var(--danger)',
+          border: 'color-mix(in srgb, var(--danger) 35%, transparent)',
+          text: license.status === 'expired' ? 'منتهي الصلاحية' : 'ترخيص ملغي',
+        }
+      : {
+          bg: 'var(--warning-soft)',
+          color: 'var(--warning)',
+          border: 'color-mix(in srgb, var(--warning) 35%, transparent)',
+          text: 'نسخة تجريبية',
+        };
+
   return (
     <section id="tab-plans" aria-label="الباقات والتفعيل" className="space-y-6">
+      {!licensePublicKeyConfigured && !licenseServerConfigured && (
+        <div
+          className="rounded-2xl p-4 border text-xs font-bold leading-relaxed"
+          style={{
+            backgroundColor: 'var(--warning-soft)',
+            color: 'var(--warning)',
+            borderColor: 'color-mix(in srgb, var(--warning) 40%, transparent)',
+          }}
+        >
+          ملاحظة إعداد: لم يتم ربط المفتاح العام للتراخيص الرقمية (Ed25519) في هذه النسخة بعد. يمكنك توليده عبر أداة المالك الخاصة (vendor-keygen) وإضافة المفتاح العام فقط قبل تسليم البرنامج للعملاء.
+        </div>
+      )}
+
       {/* Device ID & Activation Card */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-6 pos-surface rounded-2xl p-6 space-y-4">
@@ -108,27 +147,19 @@ export const PlansTab: React.FC<PlansTabProps> = ({
               <div>
                 <h2 className="text-lg font-extrabold">معرّف هذا الجهاز (Device ID)</h2>
                 <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                  أرسل هذا المعرّف للحصول على كود تفعيل مرتبط بجهازك
+                  أرسل هذا المعرّف لمالك التطبيق للحصول على كود تفعيل موقّع مرتبط بجهازك
                 </p>
               </div>
             </div>
             <span
-              className="rounded-md px-2.5 py-1 text-xs font-extrabold border"
-              style={
-                license.status === 'active'
-                  ? {
-                      backgroundColor: 'var(--success-soft)',
-                      color: 'var(--success)',
-                      borderColor: 'color-mix(in srgb, var(--success) 35%, transparent)',
-                    }
-                  : {
-                      backgroundColor: 'var(--warning-soft)',
-                      color: 'var(--warning)',
-                      borderColor: 'color-mix(in srgb, var(--warning) 35%, transparent)',
-                    }
-              }
+              className="rounded-md px-2.5 py-1 text-xs font-extrabold border shrink-0"
+              style={{
+                backgroundColor: badgeTone.bg,
+                color: badgeTone.color,
+                borderColor: badgeTone.border,
+              }}
             >
-              {license.status === 'active' ? `مفعّل (${getPlanLabel(license.plan).split(' ')[0]})` : 'نسخة تجريبية'}
+              {badgeTone.text}
             </span>
           </div>
 
@@ -165,6 +196,20 @@ export const PlansTab: React.FC<PlansTabProps> = ({
             </div>
           )}
 
+          {license.status === 'expired' && (
+            <div
+              className="rounded-xl p-3 border text-xs flex items-center gap-2"
+              style={{
+                backgroundColor: 'var(--danger-soft)',
+                color: 'var(--danger)',
+                borderColor: 'color-mix(in srgb, var(--danger) 35%, transparent)',
+              }}
+            >
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              <span>انتهت صلاحية الترخيص السابق — أرسل معرّف الجهاز لتجديد الباقة.</span>
+            </div>
+          )}
+
           <a
             href={waUrl}
             target="_blank"
@@ -187,25 +232,26 @@ export const PlansTab: React.FC<PlansTabProps> = ({
                 <KeyRound className="w-5 h-5" />
               </div>
               <div>
-                <h2 className="text-lg font-extrabold">تفعيل التطبيق بالكود</h2>
+                <h2 className="text-lg font-extrabold">تفعيل التطبيق بالكود الموقّع</h2>
                 <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                  يتم التحقق من صحة الكود ومطابقته مع معرّف الجهاز عبر الخادم
+                  يتم التحقق من التوقيع الرقمي ومطابقة معرّف الجهاز محلياً دون الحاجة لإنترنت
                 </p>
               </div>
             </div>
 
             <div className="pt-3">
               <label htmlFor="activation-code" className="block text-xs font-bold mb-1.5">
-                كود التفعيل
+                كود التفعيل الموقّع (MGP1)
               </label>
-              <input
+              <textarea
                 id="activation-code"
-                type="text"
+                rows={3}
                 value={codeInput}
-                onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
-                placeholder="MG-Y-XXXX-XXXX-XXXX"
+                onChange={(e) => setCodeInput(e.target.value)}
+                placeholder="MGP1.eyJ2IjoxLC... . ..."
                 dir="ltr"
-                className="pos-input w-full rounded-xl px-4 py-3 text-center text-base font-extrabold tracking-wider tabular-nums"
+                spellCheck={false}
+                className="pos-input w-full rounded-xl px-4 py-3 text-xs font-mono leading-relaxed break-all resize-none"
               />
             </div>
           </div>
@@ -216,7 +262,7 @@ export const PlansTab: React.FC<PlansTabProps> = ({
             className="btn-accent w-full rounded-xl py-3 text-sm cursor-pointer inline-flex items-center justify-center gap-2"
           >
             <ShieldCheck className="w-4 h-4" />
-            {submitting ? 'جارٍ التحقق...' : 'تحقق وتفعيل الآن'}
+            {submitting ? 'جارٍ التحقق من التوقيع...' : 'تحقق وتفعيل الآن'}
           </button>
         </form>
       </div>

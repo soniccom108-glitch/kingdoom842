@@ -4,15 +4,12 @@ import type {
   Customer,
   LicenseStatus,
   PaymentMode,
-  PlanId,
   PosAppState,
   Product,
   ReceiptSettings,
   SaleRecord,
   StoreRole,
   TabId,
-  VendorConfig,
-  VendorLicenseRecord,
 } from './types/pos';
 import {
   calculateCartTotals,
@@ -34,7 +31,6 @@ import { InventoryTab } from './components/InventoryTab';
 import { ReceiptTab } from './components/ReceiptTab';
 import { ReportsTab } from './components/ReportsTab';
 import { PlansTab } from './components/PlansTab';
-import { VendorTab } from './components/VendorTab';
 import {
   CustomerModal,
   DebtPaymentModal,
@@ -42,7 +38,6 @@ import {
   ProductModal,
   SaleReceiptModal,
   ShiftHandoverModal,
-  VendorAuthModal,
 } from './components/Modals';
 import { ReceiptPaper } from './components/ReceiptPaper';
 import { Toast, type ToastMessage, type ToastType } from './components/Toast';
@@ -67,16 +62,9 @@ export default function App() {
   // Auth tokens kept strictly in React memory (never persisted to localStorage)
   const [ownerToken, setOwnerToken] = useState<string | null>(null);
   const [ownerConfigured, setOwnerConfigured] = useState(false);
-  const [vendorToken, setVendorToken] = useState<string | null>(null);
-  const [vendorUsername, setVendorUsername] = useState<string>('');
-  const [vendorConfigured, setVendorConfigured] = useState(false);
-  const [vendorLicenses, setVendorLicenses] = useState<VendorLicenseRecord[]>([]);
-  const [vendorLoading, setVendorLoading] = useState(false);
   const [supportWhatsapp, setSupportWhatsapp] = useState<string>('');
-  const [vendorConfig, setVendorConfig] = useState<VendorConfig>({
-    supportWhatsapp: '',
-    licenseServerUrl: '',
-  });
+  const [licensePublicKeyConfigured, setLicensePublicKeyConfigured] = useState(false);
+  const [licenseServerConfigured, setLicenseServerConfigured] = useState(false);
 
   const [license, setLicense] = useState<LicenseStatus>({
     status: 'trial',
@@ -97,18 +85,12 @@ export default function App() {
   // Modals
   const [ownerModalOpen, setOwnerModalOpen] = useState(false);
   const [ownerModalChangeMode, setOwnerModalChangeMode] = useState(false);
-  const [vendorModalOpen, setVendorModalOpen] = useState(false);
   const [productModalOpen, setProductModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [customerModalOpen, setCustomerModalOpen] = useState(false);
   const [paymentCustomer, setPaymentCustomer] = useState<Customer | null>(null);
   const [shiftModalOpen, setShiftModalOpen] = useState(false);
   const [receiptPreviewSale, setReceiptPreviewSale] = useState<SaleRecord | null>(null);
-
-  // Secret 8-tap trigger (within 3 seconds)
-  const tapTimesRef = useRef<number[]>([]);
-  const [secretTapProgress, setSecretTapProgress] = useState(0);
-  const tapResetTimerRef = useRef<number | null>(null);
 
   // Toast
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -143,7 +125,6 @@ export default function App() {
       .then((data) => {
         if (active && data) {
           setOwnerConfigured(Boolean(data.ownerConfigured));
-          setVendorConfigured(Boolean(data.vendorConfigured));
         }
       })
       .catch(() => {});
@@ -151,8 +132,12 @@ export default function App() {
     fetch('/api/config/public')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (active && data && typeof data.supportWhatsapp === 'string') {
-          setSupportWhatsapp(data.supportWhatsapp);
+        if (active && data) {
+          if (typeof data.supportWhatsapp === 'string') {
+            setSupportWhatsapp(data.supportWhatsapp);
+          }
+          setLicensePublicKeyConfigured(Boolean(data.licensePublicKeyConfigured));
+          setLicenseServerConfigured(Boolean(data.licenseServerConfigured));
         }
       })
       .catch(() => {});
@@ -243,7 +228,7 @@ export default function App() {
     const detector = new BarcodeWedgeDetector({ maxIntervalMs: 65, minLength: 4 });
     const onKeyDown = (e: KeyboardEvent) => {
       if (activeTab !== 'pos') return;
-      if (ownerModalOpen || vendorModalOpen || productModalOpen || customerModalOpen || paymentCustomer || shiftModalOpen || receiptPreviewSale) {
+      if (ownerModalOpen || productModalOpen || customerModalOpen || paymentCustomer || shiftModalOpen || receiptPreviewSale) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -260,7 +245,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, ownerModalOpen, vendorModalOpen, productModalOpen, customerModalOpen, paymentCustomer, shiftModalOpen, receiptPreviewSale]);
+  }, [activeTab, ownerModalOpen, productModalOpen, customerModalOpen, paymentCustomer, shiftModalOpen, receiptPreviewSale]);
 
   // Cart updates
   const handleUpdateCartQty = (productId: string, delta: number) => {
@@ -390,31 +375,6 @@ export default function App() {
     }
   };
 
-  // Secret 8-tap trigger within 3 seconds
-  const handleSecretTap = () => {
-    const now = Date.now();
-    const recent = [...tapTimesRef.current.filter((t) => now - t <= 3000), now];
-    tapTimesRef.current = recent;
-    setSecretTapProgress(recent.length);
-
-    if (tapResetTimerRef.current) window.clearTimeout(tapResetTimerRef.current);
-    tapResetTimerRef.current = window.setTimeout(() => {
-      tapTimesRef.current = [];
-      setSecretTapProgress(0);
-    }, 3000);
-
-    if (recent.length >= 8) {
-      tapTimesRef.current = [];
-      setSecretTapProgress(0);
-      if (vendorToken) {
-        setActiveTab('vendor');
-        notify('تم فتح لوحة مالك التطبيق', 'info');
-      } else {
-        setVendorModalOpen(true);
-      }
-    }
-  };
-
   // Store Owner Auth handlers
   const handleSetupOwner = async (password: string, confirmPassword: string): Promise<string | null> => {
     try {
@@ -483,159 +443,7 @@ export default function App() {
     notify('تم الرجوع إلى صلاحية الكاشير', 'info');
   };
 
-  // Vendor Auth & Licenses
-  const fetchVendorLicenses = useCallback(async (token: string) => {
-    setVendorLoading(true);
-    try {
-      const [licRes, cfgRes] = await Promise.all([
-        fetch('/api/vendor/licenses', {
-          headers: { Authorization: `Bearer ${token}` },
-        }),
-        fetch('/api/vendor/config', {
-          headers: { Authorization: `Bearer ${token}` },
-        }),
-      ]);
-      if (licRes.ok) {
-        const data = await licRes.json();
-        setVendorLicenses(Array.isArray(data.licenses) ? data.licenses : []);
-      }
-      if (cfgRes.ok) {
-        const cfg = await cfgRes.json();
-        setVendorConfig({
-          supportWhatsapp: String(cfg.supportWhatsapp || ''),
-          licenseServerUrl: String(cfg.licenseServerUrl || ''),
-        });
-        setSupportWhatsapp(String(cfg.supportWhatsapp || ''));
-      }
-    } finally {
-      setVendorLoading(false);
-    }
-  }, []);
-
-  const handleSaveVendorConfig = async (cfg: VendorConfig) => {
-    if (!vendorToken) return;
-    try {
-      const res = await fetch('/api/vendor/config', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${vendorToken}`,
-        },
-        body: JSON.stringify(cfg),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        notify(data.error || 'تعذر حفظ الإعدادات', 'error');
-        return;
-      }
-      setVendorConfig({
-        supportWhatsapp: String(data.supportWhatsapp || ''),
-        licenseServerUrl: String(data.licenseServerUrl || ''),
-      });
-      setSupportWhatsapp(String(data.supportWhatsapp || ''));
-      notify('تم حفظ إعدادات واتساب وخادم التراخيص', 'success');
-    } catch {
-      notify('تعذر الاتصال بالخادم', 'error');
-    }
-  };
-
-  const handleSetupVendor = async (username: string, password: string, confirmPassword: string): Promise<string | null> => {
-    try {
-      const res = await fetch('/api/auth/vendor/setup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password, confirmPassword }),
-      });
-      const data = await res.json();
-      if (!res.ok) return data.error || 'تعذر إعداد الحساب';
-      setVendorToken(data.token);
-      setVendorUsername(data.username);
-      setVendorConfigured(true);
-      setActiveTab('vendor');
-      fetchVendorLicenses(data.token);
-      notify('تم إنشاء حساب مالك التطبيق وفتح لوحة التراخيص', 'success');
-      return null;
-    } catch {
-      return 'تعذر الاتصال بالخادم';
-    }
-  };
-
-  const handleLoginVendor = async (username: string, password: string): Promise<string | null> => {
-    try {
-      const res = await fetch('/api/auth/vendor/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
-      });
-      const data = await res.json();
-      if (!res.ok) return data.error || 'بيانات الدخول غير صحيحة';
-      setVendorToken(data.token);
-      setVendorUsername(data.username);
-      setActiveTab('vendor');
-      fetchVendorLicenses(data.token);
-      notify('مرحباً بك في لوحة مالك التطبيق', 'success');
-      return null;
-    } catch {
-      return 'تعذر الاتصال بالخادم';
-    }
-  };
-
-  const handleGenerateLicense = async (payload: { deviceId: string; plan: PlanId; customerName: string }) => {
-    if (!vendorToken) return;
-    const res = await fetch('/api/vendor/licenses', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${vendorToken}`,
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      notify(data.error || 'تعذر توليد الكود', 'error');
-      return;
-    }
-    setVendorLicenses((prev) => [data.license, ...prev]);
-    notify(`تم توليد كود التفعيل: ${data.license.code}`, 'success');
-  };
-
-  const handleExtendLicense = async (id: string) => {
-    if (!vendorToken) return;
-    const res = await fetch(`/api/vendor/licenses/${encodeURIComponent(id)}/extend`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${vendorToken}` },
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      notify(data.error || 'تعذر التمديد', 'error');
-      return;
-    }
-    setVendorLicenses((prev) => prev.map((l) => (l.id === id ? data.license : l)));
-    notify('تم تمديد الترخيص +30 يوماً', 'success');
-  };
-
-  const handleRevokeLicense = async (id: string) => {
-    if (!vendorToken) return;
-    const res = await fetch(`/api/vendor/licenses/${encodeURIComponent(id)}/revoke`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${vendorToken}` },
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      notify(data.error || 'تعذر إلغاء الترخيص', 'error');
-      return;
-    }
-    setVendorLicenses((prev) => prev.map((l) => (l.id === id ? data.license : l)));
-    if (state && data.license.deviceId === state.deviceId) {
-      setLicense({
-        status: 'revoked',
-        plan: data.license.plan,
-        expiresAt: data.license.expiresAt,
-        code: data.license.code,
-      });
-    }
-    notify('تم إلغاء الترخيص', 'info');
-  };
+  // Signed Offline License Activation
 
   const handleActivateCode = async (code: string) => {
     if (!state) return;
@@ -940,9 +748,6 @@ export default function App() {
           setOwnerModalOpen(true);
         }}
         license={license}
-        vendorUnlocked={Boolean(vendorToken)}
-        onSecretTap={handleSecretTap}
-        secretTapProgress={secretTapProgress}
       />
 
       <main className="no-print flex-1 max-w-[1600px] w-full mx-auto px-4 lg:px-6 py-5">
@@ -1035,28 +840,9 @@ export default function App() {
             deviceId={state.deviceId}
             license={license}
             supportWhatsapp={supportWhatsapp}
+            licensePublicKeyConfigured={licensePublicKeyConfigured}
+            licenseServerConfigured={licenseServerConfigured}
             onActivateCode={handleActivateCode}
-            onCopyText={handleCopyText}
-          />
-        )}
-
-        {activeTab === 'vendor' && vendorToken && (
-          <VendorTab
-            vendorUsername={vendorUsername}
-            currentDeviceId={state.deviceId}
-            licenses={vendorLicenses}
-            loading={vendorLoading}
-            vendorConfig={vendorConfig}
-            onSaveVendorConfig={handleSaveVendorConfig}
-            onGenerateLicense={handleGenerateLicense}
-            onExtendLicense={handleExtendLicense}
-            onRevokeLicense={handleRevokeLicense}
-            onRefresh={() => fetchVendorLicenses(vendorToken)}
-            onLogout={() => {
-              setVendorToken(null);
-              setActiveTab('pos');
-              notify('تم إغلاق لوحة مالك التطبيق', 'info');
-            }}
             onCopyText={handleCopyText}
           />
         )}
@@ -1084,15 +870,6 @@ export default function App() {
           onLoginOwner={handleLoginOwner}
           onChangeOwnerPassword={handleChangeOwnerPassword}
           onLockToCashier={handleLockToCashier}
-        />
-      )}
-
-      {vendorModalOpen && (
-        <VendorAuthModal
-          vendorConfigured={vendorConfigured}
-          onClose={() => setVendorModalOpen(false)}
-          onSetupVendor={handleSetupVendor}
-          onLoginVendor={handleLoginVendor}
         />
       )}
 

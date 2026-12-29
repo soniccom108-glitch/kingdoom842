@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>أداة إصدار تراخيص مملكة الغذاء POS (للمالك فقط)</title>
+    <style>
+      :root {
+        --bg: #0d0e12;
+        --card: #171920;
+        --input: #101218;
+        --border: #2a2e39;
+        --text: #f3f4f6;
+        --muted: #9ca3af;
+        --gold: #d4af37;
+        --gold-dark: #b8941f;
+        --green: #10b981;
+        --red: #ef4444;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 24px;
+        background: var(--bg);
+        color: var(--text);
+        font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
+        line-height: 1.5;
+      }
+      .wrap {
+        max-width: 880px;
+        margin: 0 auto;
+        display: grid;
+        gap: 18px;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 22px;
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 22px;
+        color: var(--gold);
+      }
+      h2 {
+        margin: 0 0 12px;
+        font-size: 16px;
+      }
+      p {
+        margin: 0 0 12px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .warn {
+        background: rgba(239, 68, 68, 0.12);
+        border: 1px solid rgba(239, 68, 68, 0.35);
+        color: #fca5a5;
+        border-radius: 12px;
+        padding: 10px 14px;
+        font-size: 12px;
+        font-weight: 700;
+      }
+      .ok {
+        background: rgba(16, 185, 129, 0.12);
+        border: 1px solid rgba(16, 185, 129, 0.35);
+        color: #6ee7b7;
+        border-radius: 12px;
+        padding: 10px 14px;
+        font-size: 12px;
+        font-weight: 700;
+        display: none;
+      }
+      label {
+        display: block;
+        font-size: 12px;
+        font-weight: 700;
+        margin-bottom: 6px;
+        color: #e5e7eb;
+      }
+      input,
+      select,
+      textarea {
+        width: 100%;
+        background: var(--input);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 13px;
+        font-family: inherit;
+      }
+      textarea,
+      .ltr {
+        direction: ltr;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 12px;
+        margin-bottom: 12px;
+      }
+      .btns {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin-top: 10px;
+      }
+      button,
+      a.btn {
+        border: none;
+        border-radius: 10px;
+        padding: 10px 16px;
+        font-size: 13px;
+        font-weight: 800;
+        cursor: pointer;
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .btn-gold {
+        background: var(--gold);
+        color: #111;
+      }
+      .btn-gold:hover {
+        background: var(--gold-dark);
+      }
+      .btn-dark {
+        background: #222631;
+        color: var(--text);
+        border: 1px solid var(--border);
+      }
+      .btn-green {
+        background: var(--green);
+        color: #052e16;
+      }
+      .code-out {
+        word-break: break-all;
+        min-height: 92px;
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="card">
+        <h1>أداة إصدار تراخيص مملكة الغذاء POS</h1>
+        <p>أداة خاصة بمالك التطبيق فقط — تعمل 100% دون إنترنت داخل المتصفح بتوقيع Ed25519.</p>
+        <div class="warn">
+          تحذير أمني: لا تشارك المفتاح الخاص (vendor-private.pem) مع أي عميل ولا ترفعه إلى GitHub أبداً. يُوضع المفتاح العام فقط في برنامج العملاء.
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>1. إعداد أو تحميل مفاتيحك الخاصة</h2>
+        <p>استخدم "توليد زوج مفاتيح جديد" مرة واحدة فقط، ثم احتفظ بملف المفتاح الخاص في مكان آمن على جهازك.</p>
+        <div class="btns" style="margin-bottom: 12px">
+          <button class="btn-gold" id="genBtn" type="button">توليد زوج مفاتيح Ed25519 جديد</button>
+          <label class="btn btn-dark" style="margin: 0; cursor: pointer">
+            تحميل ملف vendor-private.pem
+            <input id="privFile" type="file" accept=".pem,.txt" style="display: none" />
+          </label>
+          <button class="btn-dark" id="dlPrivBtn" type="button" disabled>تنزيل المفتاح الخاص (سري)</button>
+        </div>
+        <div class="grid">
+          <div>
+            <label for="privKey">المفتاح الخاص (PKCS#8 PEM — سري لك فقط)</label>
+            <textarea id="privKey" rows="4" placeholder="-----BEGIN PRIVATE KEY-----..."></textarea>
+          </div>
+          <div>
+            <label for="pubKey">المفتاح العام (Base64 SPKI — آمن لـ GitHub Secret: LICENSE_PUBLIC_KEY)</label>
+            <textarea id="pubKey" rows="4" readonly placeholder="يظهر بعد التوليد..."></textarea>
+          </div>
+        </div>
+        <div id="keyMsg" class="ok"></div>
+      </div>
+
+      <div class="card">
+        <h2>2. إصدار كود تفعيل موقّع للعميل</h2>
+        <div class="grid">
+          <div>
+            <label for="deviceId">معرّف جهاز العميل (Device ID)</label>
+            <input id="deviceId" class="ltr" placeholder="MG-XXXX-XXXX" />
+          </div>
+          <div>
+            <label for="customerName">اسم المحل / العميل (اختياري)</label>
+            <input id="customerName" placeholder="سوبرماركت النور" />
+          </div>
+          <div>
+            <label for="plan">الباقة</label>
+            <select id="plan">
+              <option value="weekly">أسبوعية (7 أيام)</option>
+              <option value="monthly">شهرية (30 يوماً)</option>
+              <option value="yearly" selected>سنوية (365 يوماً)</option>
+              <option value="lifetime">مدى الحياة (دائم)</option>
+            </select>
+          </div>
+          <div>
+            <label for="customDays">أيام مخصصة (اختياري)</label>
+            <input id="customDays" type="number" min="1" max="3650" placeholder="اتركه فارغاً للمدة الافتراضية" />
+          </div>
+        </div>
+        <button class="btn-gold" id="signBtn" type="button" style="width: 100%">
+          توليد كود التفعيل الموقّع (MGP1)
+        </button>
+
+        <div style="margin-top: 14px">
+          <label for="outCode">كود التفعيل الجاهز للعميل</label>
+          <textarea id="outCode" class="code-out" readonly placeholder="MGP1. ..."></textarea>
+          <div class="btns">
+            <button class="btn-dark" id="copyBtn" type="button">نسخ الكود</button>
+            <a id="waBtn" class="btn btn-green" href="#" target="_blank" rel="noopener noreferrer">إرسال عبر واتساب</a>
+          </div>
+        </div>
+        <div id="signMsg" class="ok" style="margin-top: 10px"></div>
+      </div>
+    </div>
+
+    <script>
+      const PLAN_DAYS = { weekly: 7, monthly: 30, yearly: 365, lifetime: null };
+
+      function bytesToB64(bytes) {
+        let s = '';
+        for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+        return btoa(s);
+      }
+      function bytesToB64Url(bytes) {
+        return bytesToB64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      }
+      function b64ToBytes(b64) {
+        const bin = atob(b64);
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+      }
+      function toPem(bytes, label) {
+        const b64 = bytesToB64(bytes);
+        const lines = b64.match(/.{1,64}/g) || [];
+        return `-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----`;
+      }
+      function stripPem(pem) {
+        return pem.replace(/-----BEGIN [^-]+-----/g, '').replace(/-----END [^-]+-----/g, '').replace(/\s+/g, '');
+      }
+      function normalizeDeviceId(str) {
+        return String(str || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 40);
+      }
+      function showMsg(el, text, isErr) {
+        el.style.display = 'block';
+        el.textContent = text;
+        el.style.color = isErr ? '#fca5a5' : '#6ee7b7';
+        el.style.borderColor = isErr ? 'rgba(239,68,68,0.4)' : 'rgba(16,185,129,0.4)';
+        el.style.background = isErr ? 'rgba(239,68,68,0.12)' : 'rgba(16,185,129,0.12)';
+      }
+
+      const privKeyEl = document.getElementById('privKey');
+      const pubKeyEl = document.getElementById('pubKey');
+      const keyMsg = document.getElementById('keyMsg');
+      const signMsg = document.getElementById('signMsg');
+      const dlPrivBtn = document.getElementById('dlPrivBtn');
+
+      document.getElementById('genBtn').addEventListener('click', async () => {
+        try {
+          if (!crypto.subtle) throw new Error('المتصفح لا يدعم WebCrypto');
+          const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+          const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey));
+          const spki = new Uint8Array(await crypto.subtle.exportKey('spki', pair.publicKey));
+          privKeyEl.value = toPem(pkcs8, 'PRIVATE KEY');
+          pubKeyEl.value = bytesToB64(spki);
+          dlPrivBtn.disabled = false;
+          showMsg(keyMsg, 'تم توليد زوج مفاتيح Ed25519 جديد. احفظ المفتاح الخاص في جهازك فوراً، وانسخ المفتاح العام إلى GitHub Secret باسم LICENSE_PUBLIC_KEY.', false);
+        } catch (err) {
+          showMsg(keyMsg, 'متصفحك الحالي لا يدعم توليد Ed25519 مباشرة. استخدم متصفح Chrome/Edge حديث أو شغّل: node vendor-keygen/generate-keys.cjs', true);
+        }
+      });
+
+      dlPrivBtn.addEventListener('click', () => {
+        const blob = new Blob([privKeyEl.value.trim() + '\n'], { type: 'application/x-pem-file' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'vendor-private.pem';
+        a.click();
+        URL.revokeObjectURL(a.href);
+      });
+
+      document.getElementById('privFile').addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const r = new FileReader();
+        r.onload = () => {
+          privKeyEl.value = String(r.result || '').trim();
+          dlPrivBtn.disabled = !privKeyEl.value;
+          showMsg(keyMsg, 'تم تحميل المفتاح الخاص من الملف.', false);
+        };
+        r.readAsText(file);
+      });
+
+      document.getElementById('signBtn').addEventListener('click', async () => {
+        try {
+          const pem = privKeyEl.value.trim();
+          const deviceId = normalizeDeviceId(document.getElementById('deviceId').value);
+          const customerName = document.getElementById('customerName').value.trim().slice(0, 80);
+          const plan = document.getElementById('plan').value;
+          const customDays = Number(document.getElementById('customDays').value);
+
+          if (!pem) throw new Error('حمّل أو ولّد المفتاح الخاص أولاً');
+          if (!deviceId || deviceId.length < 4) throw new Error('أدخل معرّف جهاز صحيح');
+
+          const der = b64ToBytes(stripPem(pem));
+          const key = await crypto.subtle.importKey('pkcs8', der, { name: 'Ed25519' }, false, ['sign']);
+
+          const now = Date.now();
+          const days = plan === 'lifetime' ? null : (customDays > 0 ? Math.round(customDays) : PLAN_DAYS[plan]);
+          const expiresAt = days === null ? null : new Date(now + days * 86400000).toISOString();
+          const rand = crypto.getRandomValues(new Uint8Array(4));
+          const id = 'L-' + Array.from(rand).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+
+          const payload = {
+            v: 1,
+            d: deviceId,
+            p: plan,
+            n: customerName,
+            i: new Date(now).toISOString(),
+            e: expiresAt,
+            id,
+          };
+
+          const enc = new TextEncoder();
+          const payloadB64 = bytesToB64Url(enc.encode(JSON.stringify(payload)));
+          const sigBuf = await crypto.subtle.sign({ name: 'Ed25519' }, key, enc.encode(payloadB64));
+          const sigB64 = bytesToB64Url(new Uint8Array(sigBuf));
+          const code = `MGP1.${payloadB64}.${sigB64}`;
+
+          document.getElementById('outCode').value = code;
+          const msg = `كود تفعيل مملكة الغذاء POS للجهاز ${deviceId}:\n${code}`;
+          document.getElementById('waBtn').href = `https://wa.me/?text=${encodeURIComponent(msg)}`;
+          showMsg(signMsg, `تم إصدار كود موقّع للباقة (${plan}) للجهاز ${deviceId}${expiresAt ? ` حتى ${expiresAt.slice(0, 10)}` : ' (مدى الحياة)'}.`, false);
+        } catch (err) {
+          showMsg(signMsg, err.message || 'تعذر توقيع الكود', true);
+        }
+      });
+
+      document.getElementById('copyBtn').addEventListener('click', () => {
+        const val = document.getElementById('outCode').value;
+        if (!val) return;
+        navigator.clipboard.writeText(val).then(() => showMsg(signMsg, 'تم نسخ الكود بنجاح.', false));
+      });
+    </script>
+  </body>
+</html>

@@ -149,6 +149,17 @@ export interface PublicAppConfig {
   storageEngine?: string;
 }
 
+export interface UserProfile {
+  id: string;
+  displayName: string;
+  username: string;
+  email: string;
+  role: StoreRole;
+  active: boolean;
+  createdAt: string;
+  lastLoginAt: string | null;
+}
+
 export interface VendorConfig {
   supportWhatsapp: string;
   licenseServerUrl: string;

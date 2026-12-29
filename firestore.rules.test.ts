@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import fs from 'node:fs';
+import path from 'node:path';
+
+/**
+ * Static contract verification for firestore.rules against the Dirty Dozen security spec.
+ * (Emulator-based rules execution can run when @firebase/rules-unit-testing + JVM are installed.)
+ */
+const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
+const draftPath = path.resolve(process.cwd(), 'DRAFT_firestore.rules');
+const rulesText = fs.readFileSync(fs.existsSync(rulesPath) ? rulesPath : draftPath, 'utf8');
+
+test('Default deny catch-all exists and rules_version is 2', () => {
+  assert.match(rulesText, /rules_version\s*=\s*'2';/);
+  assert.match(rulesText, /match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;/);
+});
+
+test('All collections from firebase-blueprint.json have explicit match blocks', () => {
+  for (const col of [
+    'match /stores/{storeId}',
+    'match /products/{productId}',
+    'match /customers/{customerId}',
+    'match /sales/{saleId}',
+    'match /shifts/{shiftId}',
+  ]) {
+    assert.ok(rulesText.includes(col), `Missing rule block for ${col}`);
+  }
+});
+
+test('Verified email, Master Gate, validation helpers, and immutable fields are enforced', () => {
+  assert.match(rulesText, /request\.auth\.token\.email_verified == true/);
+  assert.match(rulesText, /function parentStoreExists\(storeId\)/);
+  assert.match(rulesText, /incoming\(\)\.createdAt == request\.time/);
+  assert.match(rulesText, /incoming\(\)\.updatedAt == request\.time/);
+  assert.match(rulesText, /incoming\(\)\.ownerId == existing\(\)\.ownerId/);
+  assert.match(rulesText, /incoming\(\)\.createdAt == existing\(\)\.createdAt/);
+  assert.match(rulesText, /affectedKeys\(\)\.hasOnly/);
+  assert.match(rulesText, /isValidId\(storeId\)/);
+  assert.match(rulesText, /isValidStore\(incoming\(\)\)/);
+  assert.match(rulesText, /isValidProduct\(incoming\(\)\)/);
+  assert.match(rulesText, /isValidCustomer\(incoming\(\)\)/);
+  assert.match(rulesText, /isValidSale\(incoming\(\)\)/);
+  assert.match(rulesText, /isValidShift\(incoming\(\)\)/);
+});
+
+test('No blanket signed-in reads or list queries exist', () => {
+  assert.doesNotMatch(rulesText, /allow\s+(read|list|get)\s*:\s*if\s+isSignedIn\(\)\s*;/);
+});
+
+test('Arrays are bounded with size limits and first-element type checks', () => {
+  assert.match(rulesText, /data\.payments\.size\(\) <= 50/);
+  assert.match(rulesText, /data\.payments\[0\] is map/);
+  assert.match(rulesText, /data\.items\.size\(\) <= 200/);
+  assert.match(rulesText, /data\.items\[0\] is map/);
+});

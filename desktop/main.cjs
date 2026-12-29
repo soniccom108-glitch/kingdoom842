@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, nativeImage } = require('electron');
 const { execFileSync } = require('child_process');
 const http = require('http');
 const path = require('path');
@@ -16,6 +16,22 @@ const {
   parsePublicKey,
   verifySignedLicense,
 } = require('./license-crypto.cjs');
+const {
+  hashPassword,
+  verifyPassword,
+  timingSafeStringEqual,
+  sanitizeUser,
+  findUserByIdentifier,
+  validateProfileFields,
+  validatePasswordPair,
+  countActiveOwners,
+  createLoginThrottle,
+} = require('./auth-core.cjs');
+
+// Set explicit AppUserModelId so Windows Taskbar displays our app icon instead of generic Electron
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.mamlakatalghadha.pos');
+}
 
 // Persistent AppData directory: %APPDATA%\MamlakatAlGhadhaPOS
 const APPDATA_DIR = path.join(app.getPath('appData'), 'MamlakatAlGhadhaPOS');
@@ -25,6 +41,7 @@ const PUBLIC_KEY_FILE = path.join(__dirname, 'license-public.pem');
 
 // In-memory session signing secret (per app launch)
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const loginThrottle = createLoginThrottle();
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -61,10 +78,6 @@ function safeExec(command, args) {
   }
 }
 
-/**
- * Derives a stable SHA-256 hardware Device ID using Windows MachineGuid & BIOS SerialNumber
- * when available, falling back cleanly to OS hardware metadata.
- */
 function getHardwareDeviceId() {
   if (cachedDeviceId) return cachedDeviceId;
 
@@ -99,25 +112,6 @@ function getHardwareDeviceId() {
   const hash = crypto.createHash('sha256').update(parts.join('|')).digest('hex').toUpperCase();
   cachedDeviceId = `MG-${hash.slice(0, 4)}-${hash.slice(4, 8)}`;
   return cachedDeviceId;
-}
-
-function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-  return { salt, hash };
-}
-
-function verifyPassword(password, record) {
-  const computed = crypto.scryptSync(password, record.salt, 64);
-  const stored = Buffer.from(record.hash, 'hex');
-  if (computed.length !== stored.length) return false;
-  return crypto.timingSafeEqual(computed, stored);
-}
-
-function timingSafeStringEqual(a, b) {
-  const ha = crypto.createHash('sha256').update(a).digest();
-  const hb = crypto.createHash('sha256').update(b).digest();
-  return crypto.timingSafeEqual(ha, hb);
 }
 
 function isSafeHttpUrl(urlStr) {
@@ -161,8 +155,8 @@ function readBuildConfig() {
   return { supportWhatsapp, licenseServerUrl, licensePublicKey };
 }
 
-function signToken(sub, ttlSeconds = 60 * 60 * 12) {
-  const payload = { role: 'owner', sub, exp: Math.floor(Date.now() / 1000) + ttlSeconds };
+function signToken(role, userId, sub, ttlSeconds = 60 * 60 * 12) {
+  const payload = { role, userId, sub, exp: Math.floor(Date.now() / 1000) + ttlSeconds };
   const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
   return `${body}.${sig}`;
@@ -176,8 +170,10 @@ function verifyToken(token) {
     const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
     if (!timingSafeStringEqual(sig, expectedSig)) return null;
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
-    if (payload.role !== 'owner') return null;
-    if (typeof payload.exp !== 'number' || payload.exp < Math.floor(Date.now() / 1000)) return null;
+    if (payload.role !== 'owner' && payload.role !== 'cashier') return null;
+    if (!payload.userId || typeof payload.exp !== 'number' || payload.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
     return payload;
   } catch {
     return null;
@@ -190,10 +186,30 @@ function extractBearer(req) {
   return auth.slice(7).trim() || null;
 }
 
-function requireOwner(req) {
+function resolveSessionUser(req) {
   const token = extractBearer(req);
-  if (!token) return false;
-  return Boolean(verifyToken(token));
+  const payload = token ? verifyToken(token) : null;
+  if (!payload) return null;
+  const store = db.loadAuthStore();
+  if (payload.userId === 'legacy-owner') {
+    if (!store.ownerPassword) return null;
+    return {
+      isLegacyOwner: true,
+      user: {
+        id: 'legacy-owner',
+        displayName: 'مالك المحل',
+        username: 'owner',
+        email: '',
+        role: 'owner',
+        active: true,
+        createdAt: store.updatedAt,
+        lastLoginAt: null,
+      },
+    };
+  }
+  const found = (store.users || []).find((u) => u.id === payload.userId);
+  if (!found || found.active === false) return null;
+  return { isLegacyOwner: false, user: sanitizeUser(found) };
 }
 
 function sendJson(res, status, data) {
@@ -257,10 +273,29 @@ async function handleApiRequest(req, res, parsedUrl) {
 
   if (method === 'GET' && pathname === '/api/auth/status') {
     const store = db.loadAuthStore();
+    const users = Array.isArray(store.users) ? store.users : [];
+    const hasOwners = countActiveOwners(users) > 0 || Boolean(store.ownerPassword);
     return sendJson(res, 200, {
-      ownerConfigured: Boolean(store.ownerPassword),
+      hasUsers: users.length > 0,
+      ownerConfigured: hasOwners,
+      legacyOwnerOnly: users.length === 0 && Boolean(store.ownerPassword),
       vendorLocked: true,
     });
+  }
+
+  if (method === 'GET' && pathname === '/api/auth/me') {
+    const auth = resolveSessionUser(req);
+    if (!auth) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول أولاً' });
+    return sendJson(res, 200, { user: auth.user });
+  }
+
+  if (method === 'GET' && pathname === '/api/users') {
+    const auth = resolveSessionUser(req);
+    if (!auth || auth.user.role !== 'owner') {
+      return sendJson(res, 403, { error: 'هذا الإجراء متاح لمالك المحل فقط' });
+    }
+    const store = db.loadAuthStore();
+    return sendJson(res, 200, { users: (store.users || []).map(sanitizeUser) });
   }
 
   let body = {};
@@ -272,44 +307,314 @@ async function handleApiRequest(req, res, parsedUrl) {
     }
   }
 
-  // Store Owner Auth
-  if (method === 'POST' && pathname === '/api/auth/owner/setup') {
-    const password = typeof body.password === 'string' ? body.password : '';
-    const confirm = typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
-    if (password.length < 4) return sendJson(res, 400, { error: 'كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل' });
-    if (password !== confirm) return sendJson(res, 400, { error: 'كلمتا المرور غير متطابقتين' });
+  // Register account (email and/or username + password)
+  if (method === 'POST' && pathname === '/api/auth/register') {
     const store = db.loadAuthStore();
-    if (store.ownerPassword) return sendJson(res, 409, { error: 'تم إعداد كلمة مرور مالك المحل مسبقاً' });
-    store.ownerPassword = hashPassword(password);
+    const users = Array.isArray(store.users) ? store.users : [];
+    const profile = validateProfileFields(
+      { displayName: body.displayName, email: body.email, username: body.username },
+      users
+    );
+    if (!profile.ok) return sendJson(res, 400, { error: profile.error });
+    const pw = validatePasswordPair(body.password, body.confirmPassword, 4);
+    if (!pw.ok) return sendJson(res, 400, { error: pw.error });
+
+    const hasExistingOwner = countActiveOwners(users) > 0 || Boolean(store.ownerPassword);
+    const nowIso = new Date().toISOString();
+    const newUser = {
+      id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+      displayName: profile.displayName,
+      username: profile.username,
+      email: profile.email,
+      password: hashPassword(pw.password),
+      role: hasExistingOwner ? 'cashier' : 'owner',
+      active: true,
+      createdAt: nowIso,
+      lastLoginAt: nowIso,
+    };
+    users.push(newUser);
+    store.users = users;
     db.saveAuthStore(store);
-    return sendJson(res, 200, { token: signToken('store-owner'), ownerConfigured: true });
+    const safe = sanitizeUser(newUser);
+    return sendJson(res, 201, { token: signToken(safe.role, safe.id, safe.username || safe.email), user: safe });
   }
 
-  if (method === 'POST' && pathname === '/api/auth/owner/login') {
+  // Login by email or username + password
+  if (method === 'POST' && pathname === '/api/auth/login') {
+    const rawId = typeof body.identifier === 'string' ? body.identifier.trim() : '';
     const password = typeof body.password === 'string' ? body.password : '';
+    if (!rawId || !password) {
+      return sendJson(res, 400, { error: 'يرجى إدخال البريد الإلكتروني أو اسم المستخدم وكلمة المرور' });
+    }
+    const throttleCheck = loginThrottle.check(rawId);
+    if (!throttleCheck.allowed) {
+      return sendJson(res, 429, {
+        error: `تم إيقاف المحاولات مؤقتاً لكثرة الأخطاء. أعد المحاولة بعد ${throttleCheck.waitSec} ثانية`,
+      });
+    }
+
     const store = db.loadAuthStore();
-    if (!store.ownerPassword) return sendJson(res, 400, { error: 'لم يتم تعيين كلمة مرور مالك المحل بعد' });
-    if (!verifyPassword(password, store.ownerPassword)) return sendJson(res, 401, { error: 'كلمة المرور غير صحيحة' });
-    return sendJson(res, 200, { token: signToken('store-owner') });
+    const users = Array.isArray(store.users) ? store.users : [];
+    const user = findUserByIdentifier(users, rawId);
+    if (user) {
+      if (user.active === false) {
+        return sendJson(res, 403, { error: 'هذا الحساب معطّل. راجع مالك المحل لتفعيله.' });
+      }
+      if (!verifyPassword(password, user.password)) {
+        loginThrottle.recordFailure(rawId);
+        return sendJson(res, 401, { error: 'بيانات الدخول غير صحيحة' });
+      }
+      loginThrottle.clear(rawId);
+      user.lastLoginAt = new Date().toISOString();
+      store.users = users;
+      db.saveAuthStore(store);
+      const safe = sanitizeUser(user);
+      return sendJson(res, 200, { token: signToken(safe.role, safe.id, safe.username || safe.email), user: safe });
+    }
+
+    const lowered = rawId.toLowerCase();
+    if (
+      store.ownerPassword &&
+      (users.length === 0 || lowered === 'owner' || lowered === 'مالك') &&
+      verifyPassword(password, store.ownerPassword)
+    ) {
+      loginThrottle.clear(rawId);
+      return sendJson(res, 200, {
+        token: signToken('owner', 'legacy-owner', 'owner'),
+        user: {
+          id: 'legacy-owner',
+          displayName: 'مالك المحل',
+          username: 'owner',
+          email: '',
+          role: 'owner',
+          active: true,
+          createdAt: store.updatedAt,
+          lastLoginAt: new Date().toISOString(),
+        },
+      });
+    }
+
+    loginThrottle.recordFailure(rawId);
+    return sendJson(res, 401, { error: 'بيانات الدخول غير صحيحة' });
   }
 
-  if (method === 'POST' && pathname === '/api/auth/owner/change') {
-    if (!requireOwner(req)) return sendJson(res, 401, { error: 'Authentication required' });
-    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
-    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
-    const confirmPassword = typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
-    if (newPassword.length < 4) return sendJson(res, 400, { error: 'كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل' });
-    if (newPassword !== confirmPassword) return sendJson(res, 400, { error: 'كلمتا المرور الجديدتان غير متطابقتين' });
+  // Update own profile (name/email/username) or upgrade legacy owner
+  if (method === 'PUT' && pathname === '/api/auth/me') {
+    const auth = resolveSessionUser(req);
+    if (!auth) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول أولاً' });
     const store = db.loadAuthStore();
-    if (!store.ownerPassword || !verifyPassword(currentPassword, store.ownerPassword)) {
+    const users = Array.isArray(store.users) ? store.users : [];
+
+    if (auth.isLegacyOwner) {
+      const profile = validateProfileFields(
+        { displayName: body.displayName, email: body.email, username: body.username },
+        users
+      );
+      if (!profile.ok) return sendJson(res, 400, { error: profile.error });
+      if (!store.ownerPassword) return sendJson(res, 400, { error: 'تعذر ترقية الحساب القديم' });
+      const nowIso = new Date().toISOString();
+      const upgraded = {
+        id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+        displayName: profile.displayName,
+        username: profile.username,
+        email: profile.email,
+        password: store.ownerPassword,
+        role: 'owner',
+        active: true,
+        createdAt: nowIso,
+        lastLoginAt: nowIso,
+      };
+      users.push(upgraded);
+      store.users = users;
+      store.ownerPassword = null;
+      db.saveAuthStore(store);
+      const safe = sanitizeUser(upgraded);
+      return sendJson(res, 200, { token: signToken('owner', safe.id, safe.username || safe.email), user: safe });
+    }
+
+    const user = users.find((u) => u.id === auth.user.id);
+    if (!user) return sendJson(res, 404, { error: 'الحساب غير موجود' });
+    const profile = validateProfileFields(
+      {
+        displayName: body.displayName !== undefined ? body.displayName : user.displayName,
+        email: body.email !== undefined ? body.email : user.email,
+        username: body.username !== undefined ? body.username : user.username,
+      },
+      users,
+      user.id
+    );
+    if (!profile.ok) return sendJson(res, 400, { error: profile.error });
+    user.displayName = profile.displayName;
+    user.email = profile.email;
+    user.username = profile.username;
+    store.users = users;
+    db.saveAuthStore(store);
+    return sendJson(res, 200, { user: sanitizeUser(user) });
+  }
+
+  // Change own password
+  if (method === 'POST' && pathname === '/api/auth/me/password') {
+    const auth = resolveSessionUser(req);
+    if (!auth) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول أولاً' });
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const pw = validatePasswordPair(body.newPassword, body.confirmPassword, 4);
+    if (!pw.ok) return sendJson(res, 400, { error: pw.error });
+    const store = db.loadAuthStore();
+    if (auth.isLegacyOwner) {
+      if (!store.ownerPassword || !verifyPassword(currentPassword, store.ownerPassword)) {
+        return sendJson(res, 401, { error: 'كلمة المرور الحالية غير صحيحة' });
+      }
+      store.ownerPassword = hashPassword(pw.password);
+      db.saveAuthStore(store);
+      return sendJson(res, 200, { ok: true });
+    }
+    const users = Array.isArray(store.users) ? store.users : [];
+    const user = users.find((u) => u.id === auth.user.id);
+    if (!user || !verifyPassword(currentPassword, user.password)) {
       return sendJson(res, 401, { error: 'كلمة المرور الحالية غير صحيحة' });
     }
-    store.ownerPassword = hashPassword(newPassword);
+    user.password = hashPassword(pw.password);
+    store.users = users;
     db.saveAuthStore(store);
     return sendJson(res, 200, { ok: true });
   }
 
-  // Signed offline license status (strict Ed25519 re-verification or central server)
+  // Staff Management (Owner only)
+  if (method === 'POST' && pathname === '/api/users') {
+    const auth = resolveSessionUser(req);
+    if (!auth || auth.user.role !== 'owner') {
+      return sendJson(res, 403, { error: 'هذا الإجراء متاح لمالك المحل فقط' });
+    }
+    const store = db.loadAuthStore();
+    const users = Array.isArray(store.users) ? store.users : [];
+    const profile = validateProfileFields(
+      { displayName: body.displayName, email: body.email, username: body.username },
+      users
+    );
+    if (!profile.ok) return sendJson(res, 400, { error: profile.error });
+    const pw = validatePasswordPair(body.password, body.confirmPassword !== undefined ? body.confirmPassword : body.password, 4);
+    if (!pw.ok) return sendJson(res, 400, { error: pw.error });
+    const user = {
+      id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+      displayName: profile.displayName,
+      username: profile.username,
+      email: profile.email,
+      password: hashPassword(pw.password),
+      role: body.role === 'owner' ? 'owner' : 'cashier',
+      active: true,
+      createdAt: new Date().toISOString(),
+      lastLoginAt: null,
+    };
+    users.push(user);
+    store.users = users;
+    db.saveAuthStore(store);
+    return sendJson(res, 201, { user: sanitizeUser(user) });
+  }
+
+  const userMatch = pathname.match(/^\/api\/users\/([^/]+)$/);
+  if (userMatch && method === 'PUT') {
+    const auth = resolveSessionUser(req);
+    if (!auth || auth.user.role !== 'owner') {
+      return sendJson(res, 403, { error: 'هذا الإجراء متاح لمالك المحل فقط' });
+    }
+    const id = decodeURIComponent(userMatch[1]);
+    const store = db.loadAuthStore();
+    const users = Array.isArray(store.users) ? store.users : [];
+    const user = users.find((u) => u.id === id);
+    if (!user) return sendJson(res, 404, { error: 'الحساب غير موجود' });
+
+    const profile = validateProfileFields(
+      {
+        displayName: body.displayName !== undefined ? body.displayName : user.displayName,
+        email: body.email !== undefined ? body.email : user.email,
+        username: body.username !== undefined ? body.username : user.username,
+      },
+      users,
+      user.id
+    );
+    if (!profile.ok) return sendJson(res, 400, { error: profile.error });
+
+    const nextRole = body.role === 'owner' ? 'owner' : body.role === 'cashier' ? 'cashier' : user.role;
+    const nextActive = typeof body.active === 'boolean' ? body.active : user.active;
+    if (
+      user.role === 'owner' &&
+      user.active !== false &&
+      (nextRole !== 'owner' || !nextActive) &&
+      countActiveOwners(users) <= 1 &&
+      !store.ownerPassword
+    ) {
+      return sendJson(res, 400, { error: 'لا يمكن تعطيل أو خفض صلاحية آخر مالك محل فعّال' });
+    }
+    if (typeof body.newPassword === 'string' && body.newPassword.length > 0) {
+      const pw = validatePasswordPair(body.newPassword, body.newPassword, 4);
+      if (!pw.ok) return sendJson(res, 400, { error: pw.error });
+      user.password = hashPassword(pw.password);
+    }
+    user.displayName = profile.displayName;
+    user.email = profile.email;
+    user.username = profile.username;
+    user.role = nextRole;
+    user.active = nextActive;
+    store.users = users;
+    db.saveAuthStore(store);
+    return sendJson(res, 200, { user: sanitizeUser(user) });
+  }
+
+  if (userMatch && method === 'DELETE') {
+    const auth = resolveSessionUser(req);
+    if (!auth || auth.user.role !== 'owner') {
+      return sendJson(res, 403, { error: 'هذا الإجراء متاح لمالك المحل فقط' });
+    }
+    const id = decodeURIComponent(userMatch[1]);
+    const store = db.loadAuthStore();
+    const users = Array.isArray(store.users) ? store.users : [];
+    const idx = users.findIndex((u) => u.id === id);
+    if (idx === -1) return sendJson(res, 404, { error: 'الحساب غير موجود' });
+    const target = users[idx];
+    if (
+      target.role === 'owner' &&
+      target.active !== false &&
+      countActiveOwners(users) <= 1 &&
+      !store.ownerPassword
+    ) {
+      return sendJson(res, 400, { error: 'لا يمكن حذف آخر مالك محل فعّال' });
+    }
+    users.splice(idx, 1);
+    store.users = users;
+    db.saveAuthStore(store);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // Legacy owner password login compatibility
+  if (method === 'POST' && pathname === '/api/auth/owner/login') {
+    const password = typeof body.password === 'string' ? body.password : '';
+    const store = db.loadAuthStore();
+    if (store.ownerPassword && verifyPassword(password, store.ownerPassword)) {
+      return sendJson(res, 200, {
+        token: signToken('owner', 'legacy-owner', 'owner'),
+        user: {
+          id: 'legacy-owner',
+          displayName: 'مالك المحل',
+          username: 'owner',
+          email: '',
+          role: 'owner',
+          active: true,
+          createdAt: store.updatedAt,
+          lastLoginAt: new Date().toISOString(),
+        },
+      });
+    }
+    const ownerUser = (store.users || []).find(
+      (u) => u.role === 'owner' && u.active !== false && verifyPassword(password, u.password)
+    );
+    if (ownerUser) {
+      const safe = sanitizeUser(ownerUser);
+      return sendJson(res, 200, { token: signToken('owner', safe.id, safe.username || safe.email), user: safe });
+    }
+    return sendJson(res, 401, { error: 'كلمة المرور غير صحيحة' });
+  }
+
+  // Signed offline license status
   if (method === 'GET' && pathname === '/api/license/status') {
     const deviceId = normalizeDeviceId(parsedUrl.searchParams.get('deviceId') || '') || getHardwareDeviceId();
     const cfg = readBuildConfig();
@@ -548,7 +853,17 @@ ipcMain.handle('pos:print-receipt', async (event, options) => {
 async function createWindow() {
   db = await new PosSqliteDatabase(APPDATA_DIR).init();
 
-  const iconPath = path.join(__dirname, 'icon.png');
+  const icoPath = path.join(__dirname, 'icon.ico');
+  const pngPath = path.join(__dirname, 'icon.png');
+  const preferredIconPath =
+    process.platform === 'win32' && fs.existsSync(icoPath)
+      ? icoPath
+      : fs.existsSync(pngPath)
+      ? pngPath
+      : undefined;
+  const appIcon = preferredIconPath ? nativeImage.createFromPath(preferredIconPath) : undefined;
+  const validIcon = appIcon && !appIcon.isEmpty() ? appIcon : preferredIconPath;
+
   const mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -556,7 +871,7 @@ async function createWindow() {
     minHeight: 700,
     title: 'مملكة الغذاء POS v2.4',
     backgroundColor: '#0D0E12',
-    icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    icon: validIcon,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -565,6 +880,10 @@ async function createWindow() {
       sandbox: true,
     },
   });
+
+  if (appIcon && !appIcon.isEmpty() && typeof mainWindow.setIcon === 'function') {
+    mainWindow.setIcon(appIcon);
+  }
 
   if (process.env.POS_DEV_URL) {
     await mainWindow.loadURL(process.env.POS_DEV_URL);

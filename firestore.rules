@@ -1,0 +1,322 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isStoreOwnerPath(storeId) {
+      return isVerifiedUser() && storeId == request.auth.uid;
+    }
+
+    function parentStoreExists(storeId) {
+      return exists(/databases/$(database)/documents/stores/$(storeId))
+        && get(/databases/$(database)/documents/stores/$(storeId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidNumberRange(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    function isValidStore(data) {
+      return data.keys().hasAll([
+          'ownerId', 'shopName', 'phone', 'address', 'footerNote',
+          'taxNumber', 'currency', 'template', 'showQr',
+          'nextInvoiceNumber', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'shopName', 'phone', 'address', 'footerNote',
+          'taxNumber', 'currency', 'template', 'showQr',
+          'nextInvoiceNumber', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.shopName is string && data.shopName.size() >= 1 && data.shopName.size() <= 80
+        && data.phone is string && data.phone.size() <= 40
+        && data.address is string && data.address.size() <= 200
+        && data.footerNote is string && data.footerNote.size() <= 300
+        && data.taxNumber is string && data.taxNumber.size() <= 60
+        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 12
+        && data.template in ['80mm', '58mm', 'a4']
+        && data.showQr is bool
+        && isValidNumberRange(data.nextInvoiceNumber, 1, 100000000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'barcode', 'category', 'price', 'cost',
+          'stock', 'minStock', 'unit', 'expiryDate', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'barcode', 'category', 'price', 'cost',
+          'stock', 'minStock', 'unit', 'expiryDate', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.barcode is string && data.barcode.size() <= 64
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 60
+        && isValidNumberRange(data.price, 0, 10000000)
+        && isValidNumberRange(data.cost, 0, 10000000)
+        && isValidNumberRange(data.stock, 0, 10000000)
+        && isValidNumberRange(data.minStock, 0, 10000000)
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 30
+        && data.expiryDate is string && data.expiryDate.size() <= 20
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomer(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'phone', 'debt', 'creditLimit',
+          'notes', 'payments', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'phone', 'debt', 'creditLimit',
+          'notes', 'payments', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.phone is string && data.phone.size() <= 40
+        && isValidNumberRange(data.debt, 0, 10000000)
+        && isValidNumberRange(data.creditLimit, 0, 10000000)
+        && data.notes is string && data.notes.size() <= 300
+        && data.payments is list
+        && data.payments.size() <= 50
+        && (data.payments.size() == 0 || data.payments[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSale(data) {
+      return data.keys().hasAll([
+          'ownerId', 'invoiceNumber', 'saleDate', 'paymentMode',
+          'customerId', 'customerName', 'items', 'subtotal', 'discount',
+          'total', 'totalCost', 'netProfit', 'paidAmount', 'changeAmount',
+          'cashierRole', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'invoiceNumber', 'saleDate', 'paymentMode',
+          'customerId', 'customerName', 'items', 'subtotal', 'discount',
+          'total', 'totalCost', 'netProfit', 'paidAmount', 'changeAmount',
+          'cashierRole', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidNumberRange(data.invoiceNumber, 1, 100000000)
+        && data.saleDate is string && data.saleDate.size() >= 1 && data.saleDate.size() <= 40
+        && data.paymentMode in ['cash', 'credit']
+        && data.customerId is string && data.customerId.size() <= 128
+        && data.customerName is string && data.customerName.size() <= 100
+        && data.items is list
+        && data.items.size() >= 1 && data.items.size() <= 200
+        && data.items[0] is map
+        && isValidNumberRange(data.subtotal, 0, 100000000)
+        && isValidNumberRange(data.discount, 0, 100000000)
+        && isValidNumberRange(data.total, 0, 100000000)
+        && isValidNumberRange(data.totalCost, 0, 100000000)
+        && isValidNumberRange(data.netProfit, -100000000, 100000000)
+        && isValidNumberRange(data.paidAmount, 0, 100000000)
+        && isValidNumberRange(data.changeAmount, 0, 100000000)
+        && data.cashierRole in ['cashier', 'owner']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidShift(data) {
+      return data.keys().hasAll([
+          'ownerId', 'openedAt', 'closedAt', 'openingCash', 'cashSales',
+          'creditSales', 'expectedCash', 'actualCash', 'variance',
+          'note', 'closedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'openedAt', 'closedAt', 'openingCash', 'cashSales',
+          'creditSales', 'expectedCash', 'actualCash', 'variance',
+          'note', 'closedBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.openedAt is string && data.openedAt.size() >= 1 && data.openedAt.size() <= 40
+        && data.closedAt is string && data.closedAt.size() >= 1 && data.closedAt.size() <= 40
+        && isValidNumberRange(data.openingCash, 0, 100000000)
+        && isValidNumberRange(data.cashSales, 0, 100000000)
+        && isValidNumberRange(data.creditSales, 0, 100000000)
+        && isValidNumberRange(data.expectedCash, 0, 100000000)
+        && isValidNumberRange(data.actualCash, 0, 100000000)
+        && isValidNumberRange(data.variance, -100000000, 100000000)
+        && data.note is string && data.note.size() <= 300
+        && data.closedBy is string && data.closedBy.size() >= 1 && data.closedBy.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /stores/{storeId} {
+      allow get: if isValidId(storeId)
+        && isStoreOwnerPath(storeId)
+        && (resource == null || existing().ownerId == request.auth.uid);
+
+      allow list: if isStoreOwnerPath(storeId)
+        && existing().ownerId == request.auth.uid;
+
+      allow create: if isValidId(storeId)
+        && isStoreOwnerPath(storeId)
+        && isValidStore(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(storeId)
+        && isStoreOwnerPath(storeId)
+        && isValidStore(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'shopName', 'phone', 'address', 'footerNote', 'taxNumber',
+          'currency', 'template', 'showQr', 'nextInvoiceNumber', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(storeId)
+        && isStoreOwnerPath(storeId)
+        && existing().ownerId == request.auth.uid;
+
+      match /products/{productId} {
+        allow get: if isValidId(storeId) && isValidId(productId)
+          && isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isValidId(storeId) && isValidId(productId)
+          && isStoreOwnerPath(storeId)
+          && isValidProduct(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentStoreExists(storeId);
+
+        allow update: if isValidId(storeId) && isValidId(productId)
+          && isStoreOwnerPath(storeId)
+          && isValidProduct(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'barcode', 'category', 'price', 'cost',
+            'stock', 'minStock', 'unit', 'expiryDate', 'updatedAt'
+          ])
+          && parentStoreExists(storeId);
+
+        allow delete: if isValidId(storeId) && isValidId(productId)
+          && isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid
+          && parentStoreExists(storeId);
+      }
+
+      match /customers/{customerId} {
+        allow get: if isValidId(storeId) && isValidId(customerId)
+          && isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isValidId(storeId) && isValidId(customerId)
+          && isStoreOwnerPath(storeId)
+          && isValidCustomer(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentStoreExists(storeId);
+
+        allow update: if isValidId(storeId) && isValidId(customerId)
+          && isStoreOwnerPath(storeId)
+          && isValidCustomer(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'phone', 'debt', 'creditLimit', 'notes', 'payments', 'updatedAt'
+          ])
+          && parentStoreExists(storeId);
+
+        allow delete: if isValidId(storeId) && isValidId(customerId)
+          && isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid
+          && parentStoreExists(storeId);
+      }
+
+      match /sales/{saleId} {
+        allow get: if isValidId(storeId) && isValidId(saleId)
+          && isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isValidId(storeId) && isValidId(saleId)
+          && isStoreOwnerPath(storeId)
+          && isValidSale(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentStoreExists(storeId);
+
+        allow update: if false;
+
+        allow delete: if isValidId(storeId) && isValidId(saleId)
+          && isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid
+          && parentStoreExists(storeId);
+      }
+
+      match /shifts/{shiftId} {
+        allow get: if isValidId(storeId) && isValidId(shiftId)
+          && isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isValidId(storeId) && isValidId(shiftId)
+          && isStoreOwnerPath(storeId)
+          && isValidShift(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentStoreExists(storeId);
+
+        allow update: if false;
+
+        allow delete: if isValidId(storeId) && isValidId(shiftId)
+          && isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid
+          && parentStoreExists(storeId);
+      }
+    }
+  }
+}

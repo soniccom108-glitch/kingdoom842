@@ -89,6 +89,14 @@ export async function loadInitialPosState(): Promise<PosAppState> {
     if (res.ok) {
       const data = (await res.json()) as { state?: PosAppState | null };
       if (data.state && Array.isArray(data.state.products)) {
+        if (window.desktopAPI?.getDeviceId) {
+          try {
+            const hwId = await window.desktopAPI.getDeviceId();
+            if (hwId) data.state.deviceId = hwId;
+          } catch {
+            // Keep backup deviceId
+          }
+        }
         savePosStateLocal(data.state);
         return data.state;
       }

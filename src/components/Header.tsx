@@ -13,28 +13,38 @@ import {
   ShieldCheck,
   UserCheck,
   User,
+  Cloud,
+  CloudOff,
+  RefreshCw,
 } from 'lucide-react';
-import type { LicenseStatus, StoreRole, TabId, ThemeMode } from '../types/pos';
+import type { LicenseStatus, StoreRole, TabId, ThemeMode, UserProfile } from '../types/pos';
+import type { CloudSyncStatus } from '../utils/cloudSync';
 import { daysUntil, getPlanLabel } from '../utils/posMath';
 
 interface HeaderProps {
   activeTab: TabId;
   onSelectTab: (tab: TabId) => void;
   role: StoreRole;
+  currentUser: UserProfile | null;
   theme: ThemeMode;
   onToggleTheme: () => void;
   onOpenRoleModal: () => void;
   license: LicenseStatus;
+  cloudStatus: CloudSyncStatus;
+  cloudConnected: boolean;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   activeTab,
   onSelectTab,
   role,
+  currentUser,
   theme,
   onToggleTheme,
   onOpenRoleModal,
   license,
+  cloudStatus,
+  cloudConnected,
 }) => {
   const remainingDays = daysUntil(license.expiresAt);
   const licenseBadgeText =
@@ -109,14 +119,42 @@ export const Header: React.FC<HeaderProps> = ({
               <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
                 <span
                   className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 border"
-                  style={{
-                    backgroundColor: 'var(--bg-input)',
-                    color: 'var(--text-secondary)',
-                    borderColor: 'var(--border-color)',
-                  }}
+                  style={
+                    cloudConnected && cloudStatus === 'synced'
+                      ? {
+                          backgroundColor: 'var(--success-soft)',
+                          color: 'var(--success)',
+                          borderColor: 'color-mix(in srgb, var(--success) 35%, transparent)',
+                        }
+                      : cloudConnected && cloudStatus === 'syncing'
+                      ? {
+                          backgroundColor: 'var(--accent-soft)',
+                          color: 'var(--accent)',
+                          borderColor: 'color-mix(in srgb, var(--accent) 40%, transparent)',
+                        }
+                      : {
+                          backgroundColor: 'var(--bg-input)',
+                          color: 'var(--text-secondary)',
+                          borderColor: 'var(--border-color)',
+                        }
+                  }
                 >
-                  <WifiOff className="w-3 h-3" />
-                  أوفلاين
+                  {cloudConnected ? (
+                    cloudStatus === 'syncing' ? (
+                      <RefreshCw className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Cloud className="w-3 h-3" />
+                    )
+                  ) : (
+                    <WifiOff className="w-3 h-3" />
+                  )}
+                  {cloudConnected
+                    ? cloudStatus === 'syncing'
+                      ? 'جارٍ الحفظ سحابياً'
+                      : cloudStatus === 'offline'
+                      ? 'أوفلاين (محلي)'
+                      : 'سحابة متصلة'
+                    : 'أوفلاين'}
                 </span>
                 <span
                   className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 border"
@@ -146,22 +184,53 @@ export const Header: React.FC<HeaderProps> = ({
                   }
                 >
                   {role === 'owner' ? <UserCheck className="w-3 h-3" /> : <User className="w-3 h-3" />}
-                  {role === 'owner' ? 'دور: مالك المحل' : 'دور: كاشير'}
+                  {currentUser
+                    ? `${currentUser.displayName} (${role === 'owner' ? 'مالك' : 'كاشير'})`
+                    : role === 'owner'
+                    ? 'دور: مالك المحل'
+                    : 'دور: كاشير'}
                 </span>
               </div>
             </div>
           </div>
 
-          {/* End (Left in RTL): Role Toggle + Theme Toggle */}
+          {/* End (Left in RTL): Cloud Button + Account Button + Theme Toggle */}
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenRoleModal}
+              title={cloudConnected ? 'المزامنة السحابية متصلة' : 'ربط السحابة لحفظ المنتجات'}
+              className="btn-surface inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-extrabold cursor-pointer"
+            >
+              {cloudConnected ? (
+                <Cloud
+                  className="w-4 h-4"
+                  style={{
+                    color: cloudStatus === 'synced' ? 'var(--success)' : 'var(--accent)',
+                  }}
+                />
+              ) : (
+                <CloudOff className="w-4 h-4" style={{ color: 'var(--text-secondary)' }} />
+              )}
+              <span className="hidden md:inline">
+                {cloudConnected ? 'السحابة' : 'حفظ سحابي'}
+              </span>
+            </button>
+
             <button
               type="button"
               onClick={onOpenRoleModal}
               className="btn-surface inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-sm font-bold cursor-pointer"
             >
-              <Lock className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-              <span className="hidden sm:inline">تبديل صلاحية المحل</span>
-              <span className="sm:hidden">الصلاحية</span>
+              {currentUser ? (
+                <UserCheck className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+              ) : (
+                <Lock className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+              )}
+              <span className="hidden sm:inline">
+                {currentUser ? 'حسابي' : 'تسجيل الدخول / حساب جديد'}
+              </span>
+              <span className="sm:hidden">{currentUser ? 'حسابي' : 'دخول'}</span>
             </button>
 
             <button

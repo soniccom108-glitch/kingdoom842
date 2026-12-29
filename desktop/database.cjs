@@ -129,6 +129,18 @@ class PosSqliteDatabase {
         device_id TEXT PRIMARY KEY,
         license_id TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        username TEXT,
+        email TEXT,
+        password_json TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'cashier',
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        last_login_at TEXT
+      );
     `);
     this.flush();
   }
@@ -427,9 +439,29 @@ class PosSqliteDatabase {
       activeDeviceLicenses[r.device_id] = r.license_id;
     });
 
+    const users = this.queryAll('SELECT * FROM users ORDER BY created_at ASC').map((r) => {
+      let password = null;
+      try {
+        password = JSON.parse(r.password_json || 'null');
+      } catch {
+        password = null;
+      }
+      return {
+        id: r.id,
+        displayName: r.display_name,
+        username: r.username || '',
+        email: r.email || '',
+        password,
+        role: r.role === 'owner' ? 'owner' : 'cashier',
+        active: Number(r.active) !== 0,
+        createdAt: r.created_at,
+        lastLoginAt: r.last_login_at || null,
+      };
+    });
+
     return {
       ownerPassword: this.getKv('owner_password', null),
-      vendorAccount: this.getKv('vendor_account', null),
+      users,
       licenses,
       activeDeviceLicenses,
       updatedAt: this.getKv('auth_updated_at', new Date().toISOString()),
@@ -440,8 +472,28 @@ class PosSqliteDatabase {
     this.db.run('BEGIN TRANSACTION');
     try {
       this.setKv('owner_password', store.ownerPassword || null);
-      this.setKv('vendor_account', store.vendorAccount || null);
       this.setKv('auth_updated_at', new Date().toISOString());
+
+      this.db.run('DELETE FROM users');
+      if (Array.isArray(store.users)) {
+        const stmt = this.db.prepare(
+          'INSERT INTO users (id, display_name, username, email, password_json, role, active, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        );
+        store.users.forEach((u) => {
+          stmt.run([
+            String(u.id),
+            String(u.displayName || u.username || u.email || 'مستخدم'),
+            u.username ? String(u.username) : '',
+            u.email ? String(u.email) : '',
+            JSON.stringify(u.password || null),
+            u.role === 'owner' ? 'owner' : 'cashier',
+            u.active === false ? 0 : 1,
+            String(u.createdAt || new Date().toISOString()),
+            u.lastLoginAt ? String(u.lastLoginAt) : null,
+          ]);
+        });
+        stmt.free();
+      }
 
       this.db.run('DELETE FROM licenses');
       if (Array.isArray(store.licenses)) {

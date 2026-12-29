@@ -1,0 +1,384 @@
+{
+  "entities": {
+    "Store": {
+      "title": "Store",
+      "description": "Cloud store profile, receipt configuration, and invoice sequence owned by a single authenticated Google account.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "footerNote": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "taxNumber": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 12
+        },
+        "template": {
+          "type": "string",
+          "enum": ["80mm", "58mm", "a4"]
+        },
+        "showQr": {
+          "type": "boolean"
+        },
+        "nextInvoiceNumber": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "shopName",
+        "phone",
+        "address",
+        "footerNote",
+        "taxNumber",
+        "currency",
+        "template",
+        "showQr",
+        "nextInvoiceNumber",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Inventory product record belonging to a store.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "barcode": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "price": {
+          "type": "number"
+        },
+        "cost": {
+          "type": "number"
+        },
+        "stock": {
+          "type": "number"
+        },
+        "minStock": {
+          "type": "number"
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "expiryDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "barcode",
+        "category",
+        "price",
+        "cost",
+        "stock",
+        "minStock",
+        "unit",
+        "expiryDate",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Customer debt record belonging to a store (PII isolated under owner-only store path).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "debt": {
+          "type": "number"
+        },
+        "creditLimit": {
+          "type": "number"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "payments": {
+          "type": "array",
+          "description": "Bounded payment history (max 50 entries)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "phone",
+        "debt",
+        "creditLimit",
+        "notes",
+        "payments",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Sale": {
+      "title": "Sale",
+      "description": "Completed POS sale invoice belonging to a store.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "invoiceNumber": {
+          "type": "number"
+        },
+        "saleDate": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "paymentMode": {
+          "type": "string",
+          "enum": ["cash", "credit"]
+        },
+        "customerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "items": {
+          "type": "array",
+          "description": "Bounded line items array (1..200 items)."
+        },
+        "subtotal": {
+          "type": "number"
+        },
+        "discount": {
+          "type": "number"
+        },
+        "total": {
+          "type": "number"
+        },
+        "totalCost": {
+          "type": "number"
+        },
+        "netProfit": {
+          "type": "number"
+        },
+        "paidAmount": {
+          "type": "number"
+        },
+        "changeAmount": {
+          "type": "number"
+        },
+        "cashierRole": {
+          "type": "string",
+          "enum": ["cashier", "owner"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "invoiceNumber",
+        "saleDate",
+        "paymentMode",
+        "customerId",
+        "customerName",
+        "items",
+        "subtotal",
+        "discount",
+        "total",
+        "totalCost",
+        "netProfit",
+        "paidAmount",
+        "changeAmount",
+        "cashierRole",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Shift": {
+      "title": "Shift",
+      "description": "Shift reconciliation record belonging to a store.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "openedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "closedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "openingCash": {
+          "type": "number"
+        },
+        "cashSales": {
+          "type": "number"
+        },
+        "creditSales": {
+          "type": "number"
+        },
+        "expectedCash": {
+          "type": "number"
+        },
+        "actualCash": {
+          "type": "number"
+        },
+        "variance": {
+          "type": "number"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "closedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "openedAt",
+        "closedAt",
+        "openingCash",
+        "cashSales",
+        "creditSales",
+        "expectedCash",
+        "actualCash",
+        "variance",
+        "note",
+        "closedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/stores/{storeId}": {
+      "schema": { "$ref": "Store" },
+      "description": "Owner-isolated store metadata and receipt settings (excludes base64 images)."
+    },
+    "/stores/{storeId}/products/{productId}": {
+      "schema": { "$ref": "Product" },
+      "description": "Store inventory products synchronized across devices."
+    },
+    "/stores/{storeId}/customers/{customerId}": {
+      "schema": { "$ref": "Customer" },
+      "description": "Store customers and debt ledger (PII strictly owner-only)."
+    },
+    "/stores/{storeId}/sales/{saleId}": {
+      "schema": { "$ref": "Sale" },
+      "description": "Completed POS sales invoices for cloud backup and cross-device recovery."
+    },
+    "/stores/{storeId}/shifts/{shiftId}": {
+      "schema": { "$ref": "Shift" },
+      "description": "Closed shift cash reconciliation records."
+    }
+  }
+}

@@ -14,8 +14,9 @@ import {
   ArrowLeftRight,
   RotateCcw,
 } from 'lucide-react';
-import type { AuditLogEntry, Product, SaleRecord, ShiftRecord, StoreRole } from '../types/pos';
+import type { AuditLogEntry, Product, SaleRecord, ShiftRecord, StoreRole, UserProfile } from '../types/pos';
 import { computeSalesKpis, formatCurrency, formatDateTimeAr, getStockAlerts } from '../utils/posMath';
+import { UsersManagerCard } from './UsersManagerCard';
 
 interface ReportsTabProps {
   role: StoreRole;
@@ -30,6 +31,25 @@ interface ReportsTabProps {
   onExportJsonBackup: () => void;
   onImportJsonBackup: (file: File) => void;
   onResetDemoData: () => void;
+  users: UserProfile[];
+  currentUserId: string | null;
+  usersLoading: boolean;
+  onCreateUser: (payload: {
+    displayName: string;
+    email: string;
+    username: string;
+    password: string;
+    role: StoreRole;
+  }) => Promise<string | null>;
+  onUpdateUser: (
+    id: string,
+    payload: {
+      role?: StoreRole;
+      active?: boolean;
+      newPassword?: string;
+    }
+  ) => Promise<string | null>;
+  onDeleteUser: (id: string) => Promise<string | null>;
 }
 
 export const ReportsTab: React.FC<ReportsTabProps> = ({
@@ -45,6 +65,12 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
   onExportJsonBackup,
   onImportJsonBackup,
   onResetDemoData,
+  users,
+  currentUserId,
+  usersLoading,
+  onCreateUser,
+  onUpdateUser,
+  onDeleteUser,
 }) => {
   const backupFileRef = useRef<HTMLInputElement>(null);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
@@ -425,6 +451,15 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
           </div>
         </div>
       </div>
+      {/* Staff Accounts Management (Owner Only) */}
+      <UsersManagerCard
+        users={users}
+        currentUserId={currentUserId}
+        loading={usersLoading}
+        onCreateUser={onCreateUser}
+        onUpdateUser={onUpdateUser}
+        onDeleteUser={onDeleteUser}
+      />
     </section>
   );
 };

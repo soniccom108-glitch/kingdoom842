@@ -10,6 +10,7 @@ import type {
   SaleRecord,
   StoreRole,
   TabId,
+  UserProfile,
 } from './types/pos';
 import {
   calculateCartTotals,
@@ -21,20 +22,33 @@ import {
 } from './utils/posMath';
 import { BarcodeWedgeDetector } from './utils/barcodeScanner';
 import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User as FirebaseUser,
+} from 'firebase/auth';
+import {
   loadInitialPosState,
   savePosStateLocal,
   scheduleServerSync,
 } from './utils/storageBridge';
+import { auth, googleProvider, isOfflineError, isQuotaExceededError } from './utils/firebaseClient';
+import {
+  clearCloudSyncCache,
+  pullStoreFromCloud,
+  pushStoreToCloud,
+  type CloudSyncStatus,
+} from './utils/cloudSync';
 import { Header } from './components/Header';
 import { PosTab } from './components/PosTab';
 import { InventoryTab } from './components/InventoryTab';
 import { ReceiptTab } from './components/ReceiptTab';
 import { ReportsTab } from './components/ReportsTab';
 import { PlansTab } from './components/PlansTab';
+import { AccountModal } from './components/AccountModal';
 import {
   CustomerModal,
   DebtPaymentModal,
-  OwnerRoleModal,
   ProductModal,
   SaleReceiptModal,
   ShiftHandoverModal,
@@ -61,10 +75,25 @@ export default function App() {
 
   // Auth tokens kept strictly in React memory (never persisted to localStorage)
   const [ownerToken, setOwnerToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [ownerConfigured, setOwnerConfigured] = useState(false);
+  const [legacyOwnerOnly, setLegacyOwnerOnly] = useState(false);
+  const [users, setUsers] = useState<UserProfile[]>([]);
+  const [usersLoading, setUsersLoading] = useState(false);
   const [supportWhatsapp, setSupportWhatsapp] = useState<string>('');
   const [licensePublicKeyConfigured, setLicensePublicKeyConfigured] = useState(false);
   const [licenseServerConfigured, setLicenseServerConfigured] = useState(false);
+
+  // Firebase Cloud Sync state
+  const [cloudUser, setCloudUser] = useState<FirebaseUser | null>(null);
+  const [cloudAuthReady, setCloudAuthReady] = useState(false);
+  const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>('disconnected');
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const initialCloudSyncDoneRef = useRef<string | null>(null);
+  const skipNextAutoPushRef = useRef(false);
+  const cloudPushTimerRef = useRef<number | null>(null);
+  const latestStateRef = useRef<PosAppState | null>(null);
 
   const [license, setLicense] = useState<LicenseStatus>({
     status: 'trial',
@@ -83,8 +112,8 @@ export default function App() {
   const [lastCompletedSale, setLastCompletedSale] = useState<SaleRecord | null>(null);
 
   // Modals
-  const [ownerModalOpen, setOwnerModalOpen] = useState(false);
-  const [ownerModalChangeMode, setOwnerModalChangeMode] = useState(false);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [accountModalMode, setAccountModalMode] = useState<'login' | 'register' | 'profile' | 'password' | undefined>(undefined);
   const [productModalOpen, setProductModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [customerModalOpen, setCustomerModalOpen] = useState(false);
@@ -125,6 +154,7 @@ export default function App() {
       .then((data) => {
         if (active && data) {
           setOwnerConfigured(Boolean(data.ownerConfigured));
+          setLegacyOwnerOnly(Boolean(data.legacyOwnerOnly));
         }
       })
       .catch(() => {});
@@ -147,13 +177,228 @@ export default function App() {
     };
   }, []);
 
-  // Persist state offline-first + schedule server backup sync
+  // Persist state offline-first + schedule server backup sync + debounced cloud push
   useEffect(() => {
     if (!state) return;
+    latestStateRef.current = state;
     document.documentElement.setAttribute('data-theme', state.theme);
     savePosStateLocal(state);
     scheduleServerSync(state);
-  }, [state]);
+
+    if (!cloudUser || initialCloudSyncDoneRef.current !== cloudUser.uid) {
+      return;
+    }
+    if (skipNextAutoPushRef.current) {
+      skipNextAutoPushRef.current = false;
+      return;
+    }
+    if (cloudPushTimerRef.current !== null) {
+      window.clearTimeout(cloudPushTimerRef.current);
+    }
+    const uid = cloudUser.uid;
+    cloudPushTimerRef.current = window.setTimeout(() => {
+      const snapshot = latestStateRef.current;
+      if (!snapshot) return;
+      setCloudStatus('syncing');
+      setCloudError(null);
+      pushStoreToCloud(uid, snapshot)
+        .then(() => {
+          setCloudStatus('synced');
+          setLastSyncedAt(new Date().toISOString());
+        })
+        .catch((err) => {
+          if (isOfflineError(err)) {
+            setCloudStatus('offline');
+          } else if (isQuotaExceededError(err)) {
+            setCloudStatus('error');
+            setCloudError('تم الوصول للحد اليومي المجاني للمزامنة السحابية. بياناتك محفوظة محلياً وستعود المزامنة تلقائياً غداً.');
+          } else {
+            setCloudStatus('error');
+            setCloudError('تعذرت المزامنة السحابية مؤقتاً. بياناتك محفوظة محلياً.');
+          }
+        });
+    }, 1500);
+
+    return () => {
+      if (cloudPushTimerRef.current !== null) {
+        window.clearTimeout(cloudPushTimerRef.current);
+      }
+    };
+  }, [state, cloudUser]);
+
+  // Listen to Firebase Google Auth state for Cloud Sync
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setCloudUser(user);
+      setCloudAuthReady(true);
+      if (!user) {
+        initialCloudSyncDoneRef.current = null;
+        clearCloudSyncCache();
+        setCloudStatus('disconnected');
+        setCloudError(null);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  // Automatically pull cloud data when signing into Google (or initialize cloud backup if empty)
+  const applyCloudPartialState = useCallback(
+    (partial: NonNullable<Awaited<ReturnType<typeof pullStoreFromCloud>>['partialState']>) => {
+      skipNextAutoPushRef.current = true;
+      setState((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          products: partial.products,
+          customers: partial.customers,
+          sales: partial.sales,
+          shifts: partial.shifts,
+          nextInvoiceNumber: partial.nextInvoiceNumber,
+          receiptSettings: {
+            ...prev.receiptSettings,
+            shopName: partial.receiptMeta.shopName,
+            phone: partial.receiptMeta.phone,
+            address: partial.receiptMeta.address,
+            footerNote: partial.receiptMeta.footerNote,
+            taxNumber: partial.receiptMeta.taxNumber,
+            currency: partial.receiptMeta.currency,
+            template: partial.receiptMeta.template,
+            showQr: partial.receiptMeta.showQr,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const hasState = Boolean(state);
+  useEffect(() => {
+    if (!cloudAuthReady || !cloudUser || !hasState) return;
+    if (initialCloudSyncDoneRef.current === cloudUser.uid) return;
+    let cancelled = false;
+    const uid = cloudUser.uid;
+    setCloudStatus('syncing');
+    setCloudError(null);
+
+    pullStoreFromCloud(uid)
+      .then(async (res) => {
+        if (cancelled) return;
+        if (res.exists && res.partialState) {
+          applyCloudPartialState(res.partialState);
+          initialCloudSyncDoneRef.current = uid;
+          setCloudStatus('synced');
+          setLastSyncedAt(new Date().toISOString());
+          notify(
+            `تم تنزيل ${res.partialState.products.length} منتج من السحابة تلقائياً`,
+            'success'
+          );
+        } else {
+          // First-time cloud link for this account: back up current local store
+          const currentSnap = latestStateRef.current;
+          if (!currentSnap) return;
+          await pushStoreToCloud(uid, currentSnap);
+          if (cancelled) return;
+          initialCloudSyncDoneRef.current = uid;
+          setCloudStatus('synced');
+          setLastSyncedAt(new Date().toISOString());
+          notify('تم حفظ منتجاتك وبيانات المتجر في السحابة بنجاح', 'success');
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        initialCloudSyncDoneRef.current = uid;
+        if (isOfflineError(err)) {
+          setCloudStatus('offline');
+        } else if (isQuotaExceededError(err)) {
+          setCloudStatus('error');
+          setCloudError('تم الوصول للحد اليومي المجاني للمزامنة السحابية.');
+        } else {
+          setCloudStatus('error');
+          setCloudError('تعذر الاتصال بقاعدة البيانات السحابية حالياً.');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cloudAuthReady, cloudUser, hasState, applyCloudPartialState, notify]);
+
+  const handleConnectGoogle = async () => {
+    setCloudError(null);
+    setCloudStatus('syncing');
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setCloudStatus('disconnected');
+        return;
+      }
+      setCloudStatus('error');
+      setCloudError('تعذر تسجيل الدخول عبر Google. تحقق من اتصال الإنترنت وحاول مرة أخرى.');
+    }
+  };
+
+  const handleDisconnectGoogle = async () => {
+    try {
+      await signOut(auth);
+      notify('تم فصل الحساب السحابي — بياناتك المحلية ما زالت محفوظة', 'info');
+    } catch {
+      notify('تعذر فصل الحساب السحابي', 'error');
+    }
+  };
+
+  const handlePushCloudNow = async () => {
+    if (!cloudUser || !state) return;
+    setCloudStatus('syncing');
+    setCloudError(null);
+    try {
+      await pushStoreToCloud(cloudUser.uid, state);
+      setCloudStatus('synced');
+      setLastSyncedAt(new Date().toISOString());
+      notify('تم حفظ جميع التغييرات في السحابة بنجاح', 'success');
+    } catch (err) {
+      if (isOfflineError(err)) {
+        setCloudStatus('offline');
+        notify('لا يوجد اتصال إنترنت — تم الحفظ محلياً', 'info');
+      } else if (isQuotaExceededError(err)) {
+        setCloudStatus('error');
+        setCloudError('تم الوصول للحد اليومي المجاني للمزامنة السحابية.');
+      } else {
+        setCloudStatus('error');
+        setCloudError('تعذر حفظ البيانات في السحابة حالياً.');
+      }
+    }
+  };
+
+  const handlePullCloudNow = async () => {
+    if (!cloudUser) return;
+    setCloudStatus('syncing');
+    setCloudError(null);
+    try {
+      const res = await pullStoreFromCloud(cloudUser.uid);
+      if (res.exists && res.partialState) {
+        applyCloudPartialState(res.partialState);
+        setCloudStatus('synced');
+        setLastSyncedAt(new Date().toISOString());
+        notify(
+          `تم تحديث البيانات من السحابة (${res.partialState.products.length} منتج)`,
+          'success'
+        );
+      } else {
+        setCloudStatus('synced');
+        notify('لا توجد نسخة سحابية سابقة لهذا الحساب بعد', 'info');
+      }
+    } catch (err) {
+      if (isOfflineError(err)) {
+        setCloudStatus('offline');
+        notify('لا يوجد اتصال إنترنت حالياً', 'info');
+      } else {
+        setCloudStatus('error');
+        setCloudError('تعذر تنزيل البيانات من السحابة حالياً.');
+      }
+    }
+  };
 
   const appendAudit = useCallback(
     (prev: PosAppState, actor: 'cashier' | 'owner' | 'vendor' | 'system', action: string, details: string) => ({
@@ -228,7 +473,7 @@ export default function App() {
     const detector = new BarcodeWedgeDetector({ maxIntervalMs: 65, minLength: 4 });
     const onKeyDown = (e: KeyboardEvent) => {
       if (activeTab !== 'pos') return;
-      if (ownerModalOpen || productModalOpen || customerModalOpen || paymentCustomer || shiftModalOpen || receiptPreviewSale) {
+      if (accountModalOpen || productModalOpen || customerModalOpen || paymentCustomer || shiftModalOpen || receiptPreviewSale) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -245,7 +490,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, ownerModalOpen, productModalOpen, customerModalOpen, paymentCustomer, shiftModalOpen, receiptPreviewSale]);
+  }, [activeTab, accountModalOpen, productModalOpen, customerModalOpen, paymentCustomer, shiftModalOpen, receiptPreviewSale]);
 
   // Cart updates
   const handleUpdateCartQty = (productId: string, delta: number) => {
@@ -375,72 +620,224 @@ export default function App() {
     }
   };
 
-  // Store Owner Auth handlers
-  const handleSetupOwner = async (password: string, confirmPassword: string): Promise<string | null> => {
+  // Multi-user Auth & Staff Account Handlers
+  const fetchUsers = useCallback(async (token: string) => {
+    setUsersLoading(true);
     try {
-      const res = await fetch('/api/auth/owner/setup', {
+      const res = await fetch('/api/users', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setUsers(Array.isArray(data.users) ? data.users : []);
+      }
+    } catch {
+      // Ignore offline error
+    } finally {
+      setUsersLoading(false);
+    }
+  }, []);
+
+  const handleLogin = async (identifier: string, password: string): Promise<string | null> => {
+    try {
+      const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password, confirmPassword }),
+        body: JSON.stringify({ identifier, password }),
       });
       const data = await res.json();
-      if (!res.ok) return data.error || 'تعذر حفظ كلمة المرور';
+      if (!res.ok) return data.error || 'بيانات الدخول غير صحيحة';
+      const user = data.user as UserProfile;
       setOwnerToken(data.token);
+      setCurrentUser(user);
+      setRole(user.role);
+      if (user.role === 'owner') {
+        fetchUsers(data.token);
+      } else {
+        setUsers([]);
+        if (activeTab === 'reports') setActiveTab('pos');
+      }
+      notify(`مرحباً ${user.displayName} (${user.role === 'owner' ? 'مالك المحل' : 'كاشير'})`, 'success');
+      return null;
+    } catch {
+      return 'تعذر الاتصال بالخادم';
+    }
+  };
+
+  const handleRegister = async (payload: {
+    displayName: string;
+    email: string;
+    username: string;
+    password: string;
+    confirmPassword: string;
+  }): Promise<string | null> => {
+    try {
+      const res = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) return data.error || 'تعذر إنشاء الحساب';
+      const user = data.user as UserProfile;
+      setOwnerToken(data.token);
+      setCurrentUser(user);
+      setRole(user.role);
       setOwnerConfigured(true);
-      setRole('owner');
-      notify('تم تعيين كلمة مرور المالك وتفعيل الصلاحيات الكاملة', 'success');
+      if (user.role === 'owner') {
+        setLegacyOwnerOnly(false);
+        fetchUsers(data.token);
+      }
+      notify(
+        user.role === 'owner'
+          ? `تم إنشاء حساب مالك المحل بنجاح: ${user.displayName}`
+          : `تم إنشاء حسابك بنجاح: ${user.displayName}`,
+        'success'
+      );
       return null;
     } catch {
       return 'تعذر الاتصال بالخادم';
     }
   };
 
-  const handleLoginOwner = async (password: string): Promise<string | null> => {
+  const handleUpdateProfile = async (payload: {
+    displayName: string;
+    email: string;
+    username: string;
+  }): Promise<string | null> => {
+    if (!ownerToken) return 'يرجى تسجيل الدخول أولاً';
     try {
-      const res = await fetch('/api/auth/owner/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
+      const res = await fetch('/api/auth/me', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
-      if (!res.ok) return data.error || 'كلمة المرور غير صحيحة';
-      setOwnerToken(data.token);
-      setRole('owner');
-      notify('تم تسجيل دخول مالك المحل', 'success');
+      if (!res.ok) return data.error || 'تعذر تحديث بيانات الحساب';
+      if (data.token) setOwnerToken(data.token);
+      const user = data.user as UserProfile;
+      setCurrentUser(user);
+      setLegacyOwnerOnly(false);
+      if (user.role === 'owner') {
+        fetchUsers(data.token || ownerToken);
+      }
+      notify('تم حفظ بيانات حسابك بنجاح', 'success');
       return null;
     } catch {
       return 'تعذر الاتصال بالخادم';
     }
   };
 
-  const handleChangeOwnerPassword = async (
+  const handleChangeOwnPassword = async (
     currentPassword: string,
     newPassword: string,
     confirmPassword: string
   ): Promise<string | null> => {
+    if (!ownerToken) return 'يرجى تسجيل الدخول أولاً';
     try {
-      const res = await fetch('/api/auth/owner/change', {
+      const res = await fetch('/api/auth/me/password', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${ownerToken || ''}`,
+          Authorization: `Bearer ${ownerToken}`,
         },
         body: JSON.stringify({ currentPassword, newPassword, confirmPassword }),
       });
       const data = await res.json();
       if (!res.ok) return data.error || 'تعذر تغيير كلمة المرور';
-      notify('تم تحديث كلمة مرور مالك المحل بنجاح', 'success');
+      notify('تم تحديث كلمة المرور بنجاح', 'success');
       return null;
     } catch {
       return 'تعذر الاتصال بالخادم';
     }
   };
 
-  const handleLockToCashier = () => {
+  const handleLogout = () => {
     setOwnerToken(null);
+    setCurrentUser(null);
+    setUsers([]);
     setRole('cashier');
     if (activeTab === 'reports') setActiveTab('pos');
-    notify('تم الرجوع إلى صلاحية الكاشير', 'info');
+    notify('تم تسجيل الخروج بنجاح', 'info');
+  };
+
+  const handleCreateUser = async (payload: {
+    displayName: string;
+    email: string;
+    username: string;
+    password: string;
+    role: StoreRole;
+  }): Promise<string | null> => {
+    if (!ownerToken) return 'يرجى تسجيل الدخول';
+    try {
+      const res = await fetch('/api/users', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) return data.error || 'تعذر إضافة الحساب';
+      setUsers((prev) => [...prev, data.user as UserProfile]);
+      notify(`تم إنشاء حساب: ${data.user.displayName}`, 'success');
+      return null;
+    } catch {
+      return 'تعذر الاتصال بالخادم';
+    }
+  };
+
+  const handleUpdateUser = async (
+    id: string,
+    payload: { role?: StoreRole; active?: boolean; newPassword?: string }
+  ): Promise<string | null> => {
+    if (!ownerToken) return 'يرجى تسجيل الدخول';
+    try {
+      const res = await fetch(`/api/users/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) return data.error || 'تعذر تحديث الحساب';
+      const updated = data.user as UserProfile;
+      setUsers((prev) => prev.map((u) => (u.id === id ? updated : u)));
+      if (currentUser?.id === id) {
+        setCurrentUser(updated);
+        setRole(updated.role);
+      }
+      notify('تم تحديث بيانات الحساب', 'success');
+      return null;
+    } catch {
+      return 'تعذر الاتصال بالخادم';
+    }
+  };
+
+  const handleDeleteUser = async (id: string): Promise<string | null> => {
+    if (!ownerToken) return 'يرجى تسجيل الدخول';
+    try {
+      const res = await fetch(`/api/users/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      const data = await res.json();
+      if (!res.ok) return data.error || 'تعذر حذف الحساب';
+      setUsers((prev) => prev.filter((u) => u.id !== id));
+      if (currentUser?.id === id) {
+        handleLogout();
+      }
+      notify('تم حذف الحساب', 'info');
+      return null;
+    } catch {
+      return 'تعذر الاتصال بالخادم';
+    }
   };
 
   // Signed Offline License Activation
@@ -608,7 +1005,7 @@ export default function App() {
         actualCash: payload.actualCash,
         variance,
         note: payload.note || (variance === 0 ? 'مطابق بالكامل' : 'يوجد فرق في الجرد'),
-        closedBy: 'مالك المحل',
+        closedBy: currentUser ? currentUser.displayName : 'مالك المحل',
       };
       const audit = appendAudit(
         prev,
@@ -741,13 +1138,16 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         role={role}
+        currentUser={currentUser}
         theme={state.theme}
         onToggleTheme={handleToggleTheme}
         onOpenRoleModal={() => {
-          setOwnerModalChangeMode(false);
-          setOwnerModalOpen(true);
+          setAccountModalMode(undefined);
+          setAccountModalOpen(true);
         }}
         license={license}
+        cloudStatus={cloudStatus}
+        cloudConnected={Boolean(cloudUser)}
       />
 
       <main className="no-print flex-1 max-w-[1600px] w-full mx-auto px-4 lg:px-6 py-5">
@@ -796,8 +1196,8 @@ export default function App() {
             onAddCustomer={() => setCustomerModalOpen(true)}
             onOpenPaymentModal={(c) => setPaymentCustomer(c)}
             onUnlockOwner={() => {
-              setOwnerModalChangeMode(false);
-              setOwnerModalOpen(true);
+              setAccountModalMode('login');
+              setAccountModalOpen(true);
             }}
           />
         )}
@@ -821,17 +1221,23 @@ export default function App() {
             auditLogs={state.auditLogs}
             currency={state.receiptSettings.currency}
             onUnlockOwner={() => {
-              setOwnerModalChangeMode(false);
-              setOwnerModalOpen(true);
+              setAccountModalMode('login');
+              setAccountModalOpen(true);
             }}
             onOpenPasswordChange={() => {
-              setOwnerModalChangeMode(true);
-              setOwnerModalOpen(true);
+              setAccountModalMode('password');
+              setAccountModalOpen(true);
             }}
             onOpenShiftModal={() => setShiftModalOpen(true)}
             onExportJsonBackup={handleExportJsonBackup}
             onImportJsonBackup={handleImportJsonBackup}
             onResetDemoData={handleResetDemoData}
+            users={users}
+            currentUserId={currentUser?.id ?? null}
+            usersLoading={usersLoading}
+            onCreateUser={handleCreateUser}
+            onUpdateUser={handleUpdateUser}
+            onDeleteUser={handleDeleteUser}
           />
         )}
 
@@ -857,19 +1263,29 @@ export default function App() {
       </div>
 
       {/* Modals */}
-      {ownerModalOpen && (
-        <OwnerRoleModal
-          role={role}
+      {accountModalOpen && (
+        <AccountModal
+          currentUser={currentUser}
           ownerConfigured={ownerConfigured}
-          forceChangeMode={ownerModalChangeMode}
+          legacyOwnerOnly={legacyOwnerOnly}
+          initialMode={accountModalMode}
           onClose={() => {
-            setOwnerModalOpen(false);
-            setOwnerModalChangeMode(false);
+            setAccountModalOpen(false);
+            setAccountModalMode(undefined);
           }}
-          onSetupOwner={handleSetupOwner}
-          onLoginOwner={handleLoginOwner}
-          onChangeOwnerPassword={handleChangeOwnerPassword}
-          onLockToCashier={handleLockToCashier}
+          onLogin={handleLogin}
+          onRegister={handleRegister}
+          onUpdateProfile={handleUpdateProfile}
+          onChangePassword={handleChangeOwnPassword}
+          onLogout={handleLogout}
+          cloudUser={cloudUser}
+          cloudStatus={cloudStatus}
+          lastSyncedAt={lastSyncedAt}
+          cloudError={cloudError}
+          onConnectGoogle={handleConnectGoogle}
+          onDisconnectGoogle={handleDisconnectGoogle}
+          onPushCloudNow={handlePushCloudNow}
+          onPullCloudNow={handlePullCloudNow}
         />
       )}
 

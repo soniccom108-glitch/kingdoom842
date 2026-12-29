@@ -13,12 +13,13 @@ files:
   - node_modules/sql.js/package.json
   - "!vendor-keygen/**/*"
   - "!**/*-private.pem"
+afterPack: desktop/afterPack.cjs
 extraMetadata:
   name: mamlakat-al-ghadha-pos
   version: 2.4.0
   main: desktop/main.cjs
 win:
-  icon: desktop/icon.png
+  icon: desktop/icon.ico
   signAndEditExecutable: false
   target:
     - target: nsis
@@ -34,6 +35,9 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: مملكة الغذاء POS
+  installerIcon: desktop/icon.ico
+  uninstallerIcon: desktop/icon.ico
+  installerHeaderIcon: desktop/icon.ico
   artifactName: Mamlakat-Al-Ghadha-POS-Setup-${version}.${ext}
 portable:
   artifactName: Mamlakat-Al-Ghadha-POS-Portable-${version}.${ext}

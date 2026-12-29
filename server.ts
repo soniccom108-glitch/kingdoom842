@@ -39,6 +39,68 @@ const {
   };
 };
 
+interface PasswordRecord {
+  salt: string;
+  hash: string;
+}
+
+interface StoredUser {
+  id: string;
+  displayName: string;
+  username: string;
+  email: string;
+  password: PasswordRecord;
+  role: 'owner' | 'cashier';
+  active: boolean;
+  createdAt: string;
+  lastLoginAt: string | null;
+}
+
+interface SafeUser {
+  id: string;
+  displayName: string;
+  username: string;
+  email: string;
+  role: 'owner' | 'cashier';
+  active: boolean;
+  createdAt: string;
+  lastLoginAt: string | null;
+}
+
+const {
+  hashPassword,
+  verifyPassword,
+  timingSafeStringEqual,
+  sanitizeUser,
+  findUserByIdentifier,
+  validateProfileFields,
+  validatePasswordPair,
+  countActiveOwners,
+  createLoginThrottle,
+} = require('./desktop/auth-core.cjs') as {
+  hashPassword: (pw: string) => PasswordRecord;
+  verifyPassword: (pw: string, rec: PasswordRecord | null) => boolean;
+  timingSafeStringEqual: (a: string, b: string) => boolean;
+  sanitizeUser: (u: StoredUser) => SafeUser;
+  findUserByIdentifier: (users: StoredUser[], id: string) => StoredUser | null;
+  validateProfileFields: (
+    fields: { displayName?: unknown; email?: unknown; username?: unknown },
+    existing: StoredUser[],
+    excludeId?: string | null
+  ) => { ok: true; displayName: string; email: string; username: string } | { ok: false; error: string };
+  validatePasswordPair: (
+    pw: unknown,
+    confirm: unknown,
+    minLen?: number
+  ) => { ok: true; password: string } | { ok: false; error: string };
+  countActiveOwners: (users: StoredUser[]) => number;
+  createLoginThrottle: (opts?: { maxAttempts?: number; windowMs?: number; blockMs?: number }) => {
+    check: (key: string, now?: number) => { allowed: boolean; waitSec?: number };
+    recordFailure: (key: string, now?: number) => void;
+    clear: (key: string) => void;
+  };
+};
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
@@ -52,11 +114,7 @@ const PUBLIC_KEY_FILE = path.resolve(__dirname, 'desktop', 'license-public.pem')
 
 // Session signing secret kept strictly in server memory (never written to disk)
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-
-interface PasswordRecord {
-  salt: string;
-  hash: string;
-}
+const loginThrottle = createLoginThrottle();
 
 interface StoredSignedLicense {
   code: string;
@@ -67,7 +125,8 @@ interface StoredSignedLicense {
 
 interface AuthStore {
   ownerPassword: PasswordRecord | null;
-  signedLicenses: Record<string, StoredSignedLicense>; // deviceId -> verified signed code
+  users: StoredUser[];
+  signedLicenses: Record<string, StoredSignedLicense>;
   updatedAt: string;
 }
 
@@ -159,6 +218,7 @@ function readJsonSafe<T>(filePath: string, fallback: T): T {
 function defaultAuthStore(): AuthStore {
   return {
     ownerPassword: null,
+    users: [],
     signedLicenses: {},
     updatedAt: new Date().toISOString(),
   };
@@ -168,6 +228,7 @@ function loadAuthStore(): AuthStore {
   const parsed = readJsonSafe<Partial<AuthStore>>(AUTH_FILE, defaultAuthStore());
   return {
     ownerPassword: parsed.ownerPassword ?? null,
+    users: Array.isArray(parsed.users) ? parsed.users : [],
     signedLicenses:
       parsed.signedLicenses && typeof parsed.signedLicenses === 'object'
         ? parsed.signedLicenses
@@ -181,34 +242,25 @@ function saveAuthStore(store: AuthStore): void {
   writeJsonAtomic(AUTH_FILE, store);
 }
 
-function hashPassword(password: string): PasswordRecord {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-  return { salt, hash };
-}
-
-function verifyPassword(password: string, record: PasswordRecord): boolean {
-  const computed = crypto.scryptSync(password, record.salt, 64);
-  const stored = Buffer.from(record.hash, 'hex');
-  if (computed.length !== stored.length) return false;
-  return crypto.timingSafeEqual(computed, stored);
-}
-
-function timingSafeStringEqual(a: string, b: string): boolean {
-  const ha = crypto.createHash('sha256').update(a).digest();
-  const hb = crypto.createHash('sha256').update(b).digest();
-  return crypto.timingSafeEqual(ha, hb);
-}
-
 interface SessionPayload {
-  role: 'owner';
+  role: 'owner' | 'cashier';
+  userId: string;
   sub: string;
   exp: number;
 }
 
-function signToken(sub: string, ttlSeconds = 60 * 60 * 12): string {
+interface AuthedRequest extends Request {
+  auth?: {
+    payload: SessionPayload;
+    user: SafeUser;
+    isLegacyOwner: boolean;
+  };
+}
+
+function signToken(role: 'owner' | 'cashier', userId: string, sub: string, ttlSeconds = 60 * 60 * 12): string {
   const payload: SessionPayload = {
-    role: 'owner',
+    role,
+    userId,
     sub,
     exp: Math.floor(Date.now() / 1000) + ttlSeconds,
   };
@@ -225,8 +277,10 @@ function verifyToken(token: string): SessionPayload | null {
     const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
     if (!timingSafeStringEqual(sig, expectedSig)) return null;
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SessionPayload;
-    if (payload.role !== 'owner') return null;
-    if (typeof payload.exp !== 'number' || payload.exp < Math.floor(Date.now() / 1000)) return null;
+    if (payload.role !== 'owner' && payload.role !== 'cashier') return null;
+    if (!payload.userId || typeof payload.exp !== 'number' || payload.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
     return payload;
   } catch {
     return null;
@@ -239,12 +293,57 @@ function extractBearer(req: Request): string | null {
   return auth.slice(7).trim() || null;
 }
 
-function requireOwner(req: Request, res: Response, next: NextFunction): void {
+function resolveSessionUser(token: string): { payload: SessionPayload; user: SafeUser; isLegacyOwner: boolean } | null {
+  const payload = verifyToken(token);
+  if (!payload) return null;
+  const store = loadAuthStore();
+
+  if (payload.userId === 'legacy-owner') {
+    if (!store.ownerPassword) return null;
+    return {
+      payload,
+      isLegacyOwner: true,
+      user: {
+        id: 'legacy-owner',
+        displayName: 'مالك المحل',
+        username: 'owner',
+        email: '',
+        role: 'owner',
+        active: true,
+        createdAt: store.updatedAt,
+        lastLoginAt: null,
+      },
+    };
+  }
+
+  const found = store.users.find((u) => u.id === payload.userId);
+  if (!found || found.active === false) return null;
+  return {
+    payload: { ...payload, role: found.role },
+    user: sanitizeUser(found),
+    isLegacyOwner: false,
+  };
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const token = extractBearer(req);
-  if (!token || !verifyToken(token)) {
-    res.status(401).json({ error: 'Authentication required' });
+  const resolved = token ? resolveSessionUser(token) : null;
+  if (!resolved) {
+    res.status(401).json({ error: 'يرجى تسجيل الدخول أولاً' });
     return;
   }
+  req.auth = resolved;
+  next();
+}
+
+function requireOwner(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const token = extractBearer(req);
+  const resolved = token ? resolveSessionUser(token) : null;
+  if (!resolved || resolved.user.role !== 'owner') {
+    res.status(403).json({ error: 'هذا الإجراء متاح لمالك المحل فقط' });
+    return;
+  }
+  req.auth = resolved;
   next();
 }
 
@@ -253,19 +352,16 @@ async function createApp(): Promise<void> {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '5mb' }));
 
-  // Basic security headers (do not set X-Frame-Options because preview runs in an iframe)
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
   });
 
-  // Health
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, version: '2.4' });
   });
 
-  // Public non-sensitive app configuration
   app.get('/api/config/public', (_req, res) => {
     const cfg = readBuildConfig();
     res.json({
@@ -286,69 +382,376 @@ async function createApp(): Promise<void> {
   // ---------- AUTH STATUS ----------
   app.get('/api/auth/status', (_req, res) => {
     const store = loadAuthStore();
+    const hasOwners = countActiveOwners(store.users) > 0 || Boolean(store.ownerPassword);
     res.json({
-      ownerConfigured: Boolean(store.ownerPassword),
+      hasUsers: store.users.length > 0,
+      ownerConfigured: hasOwners,
+      legacyOwnerOnly: store.users.length === 0 && Boolean(store.ownerPassword),
       vendorLocked: true,
     });
   });
 
-  // ---------- STORE OWNER AUTH ----------
-  app.post('/api/auth/owner/setup', (req, res) => {
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const confirm = typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
-    if (password.length < 4) {
-      res.status(400).json({ error: 'كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل' });
-      return;
-    }
-    if (password !== confirm) {
-      res.status(400).json({ error: 'كلمتا المرور غير متطابقتين' });
-      return;
-    }
+  // ---------- MULTI-USER REGISTER / LOGIN / PROFILE ----------
+  app.post('/api/auth/register', (req, res) => {
     const store = loadAuthStore();
-    if (store.ownerPassword) {
-      res.status(409).json({ error: 'تم إعداد كلمة مرور مالك المحل مسبقاً' });
+    const profile = validateProfileFields(
+      {
+        displayName: req.body?.displayName,
+        email: req.body?.email,
+        username: req.body?.username,
+      },
+      store.users
+    );
+    if (!profile.ok) {
+      res.status(400).json({ error: profile.error });
       return;
     }
-    store.ownerPassword = hashPassword(password);
+
+    const pw = validatePasswordPair(req.body?.password, req.body?.confirmPassword, 4);
+    if (!pw.ok) {
+      res.status(400).json({ error: pw.error });
+      return;
+    }
+
+    const hasExistingOwner = countActiveOwners(store.users) > 0 || Boolean(store.ownerPassword);
+    const assignedRole: 'owner' | 'cashier' = hasExistingOwner ? 'cashier' : 'owner';
+    const nowIso = new Date().toISOString();
+
+    const newUser: StoredUser = {
+      id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+      displayName: profile.displayName,
+      username: profile.username,
+      email: profile.email,
+      password: hashPassword(pw.password),
+      role: assignedRole,
+      active: true,
+      createdAt: nowIso,
+      lastLoginAt: nowIso,
+    };
+
+    store.users.push(newUser);
     saveAuthStore(store);
-    res.json({ token: signToken('store-owner'), ownerConfigured: true });
+
+    const safe = sanitizeUser(newUser);
+    const token = signToken(safe.role, safe.id, safe.username || safe.email);
+    res.status(201).json({ token, user: safe });
   });
 
-  app.post('/api/auth/owner/login', (req, res) => {
+  app.post('/api/auth/login', (req, res) => {
+    const rawId = typeof req.body?.identifier === 'string' ? req.body.identifier.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!rawId || !password) {
+      res.status(400).json({ error: 'يرجى إدخال البريد الإلكتروني أو اسم المستخدم وكلمة المرور' });
+      return;
+    }
+
+    const throttleCheck = loginThrottle.check(rawId);
+    if (!throttleCheck.allowed) {
+      res.status(429).json({
+        error: `تم إيقاف المحاولات مؤقتاً لكثرة الأخطاء. أعد المحاولة بعد ${throttleCheck.waitSec} ثانية`,
+      });
+      return;
+    }
+
     const store = loadAuthStore();
-    if (!store.ownerPassword) {
-      res.status(400).json({ error: 'لم يتم تعيين كلمة مرور مالك المحل بعد' });
+    const user = findUserByIdentifier(store.users, rawId);
+
+    if (user) {
+      if (user.active === false) {
+        res.status(403).json({ error: 'هذا الحساب معطّل. راجع مالك المحل لتفعيله.' });
+        return;
+      }
+      if (!verifyPassword(password, user.password)) {
+        loginThrottle.recordFailure(rawId);
+        res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
+        return;
+      }
+      loginThrottle.clear(rawId);
+      user.lastLoginAt = new Date().toISOString();
+      saveAuthStore(store);
+      const safe = sanitizeUser(user);
+      res.json({ token: signToken(safe.role, safe.id, safe.username || safe.email), user: safe });
       return;
     }
-    if (!verifyPassword(password, store.ownerPassword)) {
-      res.status(401).json({ error: 'كلمة المرور غير صحيحة' });
+
+    // Legacy single-password owner login support when no named users exist yet (or identifier is "owner")
+    const lowered = rawId.toLowerCase();
+    if (
+      store.ownerPassword &&
+      (store.users.length === 0 || lowered === 'owner' || lowered === 'مالك') &&
+      verifyPassword(password, store.ownerPassword)
+    ) {
+      loginThrottle.clear(rawId);
+      const legacyUser: SafeUser = {
+        id: 'legacy-owner',
+        displayName: 'مالك المحل',
+        username: 'owner',
+        email: '',
+        role: 'owner',
+        active: true,
+        createdAt: store.updatedAt,
+        lastLoginAt: new Date().toISOString(),
+      };
+      res.json({ token: signToken('owner', 'legacy-owner', 'owner'), user: legacyUser });
       return;
     }
-    res.json({ token: signToken('store-owner') });
+
+    loginThrottle.recordFailure(rawId);
+    res.status(401).json({ error: 'بيانات الدخول غير صحيحة' });
   });
 
-  app.post('/api/auth/owner/change', requireOwner, (req, res) => {
-    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
-    const confirmPassword = typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
+  app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+    res.json({ user: req.auth!.user });
+  });
 
-    if (newPassword.length < 4) {
-      res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل' });
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      res.status(400).json({ error: 'كلمتا المرور الجديدتان غير متطابقتين' });
-      return;
-    }
+  app.put('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+    const auth = req.auth!;
     const store = loadAuthStore();
-    if (!store.ownerPassword || !verifyPassword(currentPassword, store.ownerPassword)) {
+
+    // Upgrading legacy owner into a real named/email user account
+    if (auth.isLegacyOwner) {
+      const profile = validateProfileFields(
+        {
+          displayName: req.body?.displayName,
+          email: req.body?.email,
+          username: req.body?.username,
+        },
+        store.users
+      );
+      if (!profile.ok) {
+        res.status(400).json({ error: profile.error });
+        return;
+      }
+      if (!store.ownerPassword) {
+        res.status(400).json({ error: 'تعذر ترقية الحساب القديم' });
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      const upgraded: StoredUser = {
+        id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+        displayName: profile.displayName,
+        username: profile.username,
+        email: profile.email,
+        password: store.ownerPassword,
+        role: 'owner',
+        active: true,
+        createdAt: nowIso,
+        lastLoginAt: nowIso,
+      };
+      store.users.push(upgraded);
+      store.ownerPassword = null;
+      saveAuthStore(store);
+      const safe = sanitizeUser(upgraded);
+      res.json({ token: signToken('owner', safe.id, safe.username || safe.email), user: safe });
+      return;
+    }
+
+    const user = store.users.find((u) => u.id === auth.user.id);
+    if (!user) {
+      res.status(404).json({ error: 'الحساب غير موجود' });
+      return;
+    }
+
+    const profile = validateProfileFields(
+      {
+        displayName: req.body?.displayName ?? user.displayName,
+        email: req.body?.email ?? user.email,
+        username: req.body?.username ?? user.username,
+      },
+      store.users,
+      user.id
+    );
+    if (!profile.ok) {
+      res.status(400).json({ error: profile.error });
+      return;
+    }
+
+    user.displayName = profile.displayName;
+    user.email = profile.email;
+    user.username = profile.username;
+    saveAuthStore(store);
+    res.json({ user: sanitizeUser(user) });
+  });
+
+  app.post('/api/auth/me/password', requireAuth, (req: AuthedRequest, res) => {
+    const auth = req.auth!;
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const pw = validatePasswordPair(req.body?.newPassword, req.body?.confirmPassword, 4);
+    if (!pw.ok) {
+      res.status(400).json({ error: pw.error });
+      return;
+    }
+
+    const store = loadAuthStore();
+    if (auth.isLegacyOwner) {
+      if (!store.ownerPassword || !verifyPassword(currentPassword, store.ownerPassword)) {
+        res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة' });
+        return;
+      }
+      store.ownerPassword = hashPassword(pw.password);
+      saveAuthStore(store);
+      res.json({ ok: true });
+      return;
+    }
+
+    const user = store.users.find((u) => u.id === auth.user.id);
+    if (!user || !verifyPassword(currentPassword, user.password)) {
       res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة' });
       return;
     }
-    store.ownerPassword = hashPassword(newPassword);
+    user.password = hashPassword(pw.password);
     saveAuthStore(store);
     res.json({ ok: true });
+  });
+
+  // ---------- STAFF USER MANAGEMENT (STORE OWNER ONLY) ----------
+  app.get('/api/users', requireOwner, (_req, res) => {
+    const store = loadAuthStore();
+    res.json({ users: store.users.map(sanitizeUser) });
+  });
+
+  app.post('/api/users', requireOwner, (req, res) => {
+    const store = loadAuthStore();
+    const profile = validateProfileFields(
+      {
+        displayName: req.body?.displayName,
+        email: req.body?.email,
+        username: req.body?.username,
+      },
+      store.users
+    );
+    if (!profile.ok) {
+      res.status(400).json({ error: profile.error });
+      return;
+    }
+    const pw = validatePasswordPair(req.body?.password, req.body?.confirmPassword ?? req.body?.password, 4);
+    if (!pw.ok) {
+      res.status(400).json({ error: pw.error });
+      return;
+    }
+    const role: 'owner' | 'cashier' = req.body?.role === 'owner' ? 'owner' : 'cashier';
+    const user: StoredUser = {
+      id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+      displayName: profile.displayName,
+      username: profile.username,
+      email: profile.email,
+      password: hashPassword(pw.password),
+      role,
+      active: true,
+      createdAt: new Date().toISOString(),
+      lastLoginAt: null,
+    };
+    store.users.push(user);
+    saveAuthStore(store);
+    res.status(201).json({ user: sanitizeUser(user) });
+  });
+
+  app.put('/api/users/:id', requireOwner, (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const store = loadAuthStore();
+    const user = store.users.find((u) => u.id === id);
+    if (!user) {
+      res.status(404).json({ error: 'الحساب غير موجود' });
+      return;
+    }
+
+    const profile = validateProfileFields(
+      {
+        displayName: req.body?.displayName ?? user.displayName,
+        email: req.body?.email ?? user.email,
+        username: req.body?.username ?? user.username,
+      },
+      store.users,
+      user.id
+    );
+    if (!profile.ok) {
+      res.status(400).json({ error: profile.error });
+      return;
+    }
+
+    const nextRole: 'owner' | 'cashier' =
+      req.body?.role === 'owner' ? 'owner' : req.body?.role === 'cashier' ? 'cashier' : user.role;
+    const nextActive = typeof req.body?.active === 'boolean' ? req.body.active : user.active;
+
+    if (
+      user.role === 'owner' &&
+      user.active !== false &&
+      (nextRole !== 'owner' || !nextActive) &&
+      countActiveOwners(store.users) <= 1 &&
+      !store.ownerPassword
+    ) {
+      res.status(400).json({ error: 'لا يمكن تعطيل أو خفض صلاحية آخر مالك محل فعّال' });
+      return;
+    }
+
+    if (typeof req.body?.newPassword === 'string' && req.body.newPassword.length > 0) {
+      const pw = validatePasswordPair(req.body.newPassword, req.body.newPassword, 4);
+      if (!pw.ok) {
+        res.status(400).json({ error: pw.error });
+        return;
+      }
+      user.password = hashPassword(pw.password);
+    }
+
+    user.displayName = profile.displayName;
+    user.email = profile.email;
+    user.username = profile.username;
+    user.role = nextRole;
+    user.active = nextActive;
+    saveAuthStore(store);
+    res.json({ user: sanitizeUser(user) });
+  });
+
+  app.delete('/api/users/:id', requireOwner, (req: AuthedRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const store = loadAuthStore();
+    const idx = store.users.findIndex((u) => u.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'الحساب غير موجود' });
+      return;
+    }
+    const target = store.users[idx];
+    if (
+      target.role === 'owner' &&
+      target.active !== false &&
+      countActiveOwners(store.users) <= 1 &&
+      !store.ownerPassword
+    ) {
+      res.status(400).json({ error: 'لا يمكن حذف آخر مالك محل فعّال' });
+      return;
+    }
+    store.users.splice(idx, 1);
+    saveAuthStore(store);
+    res.json({ ok: true });
+  });
+
+  // ---------- LEGACY OWNER PASSWORD COMPATIBILITY ROUTES ----------
+  app.post('/api/auth/owner/login', (req, res) => {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const store = loadAuthStore();
+    if (store.ownerPassword && verifyPassword(password, store.ownerPassword)) {
+      res.json({
+        token: signToken('owner', 'legacy-owner', 'owner'),
+        user: {
+          id: 'legacy-owner',
+          displayName: 'مالك المحل',
+          username: 'owner',
+          email: '',
+          role: 'owner',
+          active: true,
+          createdAt: store.updatedAt,
+          lastLoginAt: new Date().toISOString(),
+        },
+      });
+      return;
+    }
+    const ownerUser = store.users.find((u) => u.role === 'owner' && u.active !== false && verifyPassword(password, u.password));
+    if (ownerUser) {
+      const safe = sanitizeUser(ownerUser);
+      res.json({ token: signToken('owner', safe.id, safe.username || safe.email), user: safe });
+      return;
+    }
+    res.status(401).json({ error: 'كلمة المرور غير صحيحة' });
   });
 
   // ---------- SIGNED OFFLINE LICENSE STATUS & ACTIVATION ----------
@@ -513,7 +916,6 @@ async function createApp(): Promise<void> {
     res.json({ ok: true, syncedAt: sanitized.syncedAt });
   });
 
-  // Reject unknown /api routes cleanly
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found' });
   });

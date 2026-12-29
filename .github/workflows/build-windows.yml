@@ -27,6 +27,7 @@ jobs:
         run: |
           npx tsx --test src/utils/posMath.test.ts
           node --test desktop/license-crypto.test.cjs
+          node --test desktop/auth-core.test.cjs
 
       - name: Inject public app configuration (if set in GitHub Secrets/Vars)
         env:
@@ -50,7 +51,7 @@ jobs:
           npm run build
 
       - name: Install Electron packager
-        run: npm install --legacy-peer-deps --no-save --no-audit --no-fund electron@33 electron-builder@25
+        run: npm install --legacy-peer-deps --no-save --no-audit --no-fund electron@33 electron-builder@25 rcedit@3
 
       - name: Package Windows EXE (Installer + Portable)
         env:

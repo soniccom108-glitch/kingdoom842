@@ -11,6 +11,7 @@ import type {
   SaleRecord,
   StoreRole,
   TabId,
+  VendorConfig,
   VendorLicenseRecord,
 } from './types/pos';
 import {
@@ -71,6 +72,11 @@ export default function App() {
   const [vendorConfigured, setVendorConfigured] = useState(false);
   const [vendorLicenses, setVendorLicenses] = useState<VendorLicenseRecord[]>([]);
   const [vendorLoading, setVendorLoading] = useState(false);
+  const [supportWhatsapp, setSupportWhatsapp] = useState<string>('');
+  const [vendorConfig, setVendorConfig] = useState<VendorConfig>({
+    supportWhatsapp: '',
+    licenseServerUrl: '',
+  });
 
   const [license, setLicense] = useState<LicenseStatus>({
     status: 'trial',
@@ -138,6 +144,15 @@ export default function App() {
         if (active && data) {
           setOwnerConfigured(Boolean(data.ownerConfigured));
           setVendorConfigured(Boolean(data.vendorConfigured));
+        }
+      })
+      .catch(() => {});
+
+    fetch('/api/config/public')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (active && data && typeof data.supportWhatsapp === 'string') {
+          setSupportWhatsapp(data.supportWhatsapp);
         }
       })
       .catch(() => {});
@@ -355,6 +370,24 @@ export default function App() {
     setPaymentMode('cash');
     setSelectedCustomerId('');
     notify(`تم إصدار الفاتورة #${saleRecord.invoiceNumber} بنجاح`, 'success');
+
+    // Auto-print & open drawer via Electron ESC/POS or Windows Silent Spooler
+    if (state.receiptSettings.printer?.autoPrintOnSale && window.desktopAPI?.printReceipt) {
+      const pr = state.receiptSettings.printer;
+      window.desktopAPI
+        .printReceipt({
+          mode: pr.mode,
+          template: state.receiptSettings.template,
+          printerName: pr.printerName,
+          host: pr.networkHost,
+          port: pr.networkPort,
+          autoCut: pr.autoCut,
+          openDrawer: pr.openDrawerOnCash && saleRecord.paymentMode === 'cash',
+          settings: state.receiptSettings,
+          sale: saleRecord,
+        })
+        .catch(() => {});
+    }
   };
 
   // Secret 8-tap trigger within 3 seconds
@@ -454,17 +487,57 @@ export default function App() {
   const fetchVendorLicenses = useCallback(async (token: string) => {
     setVendorLoading(true);
     try {
-      const res = await fetch('/api/vendor/licenses', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
+      const [licRes, cfgRes] = await Promise.all([
+        fetch('/api/vendor/licenses', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch('/api/vendor/config', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ]);
+      if (licRes.ok) {
+        const data = await licRes.json();
         setVendorLicenses(Array.isArray(data.licenses) ? data.licenses : []);
+      }
+      if (cfgRes.ok) {
+        const cfg = await cfgRes.json();
+        setVendorConfig({
+          supportWhatsapp: String(cfg.supportWhatsapp || ''),
+          licenseServerUrl: String(cfg.licenseServerUrl || ''),
+        });
+        setSupportWhatsapp(String(cfg.supportWhatsapp || ''));
       }
     } finally {
       setVendorLoading(false);
     }
   }, []);
+
+  const handleSaveVendorConfig = async (cfg: VendorConfig) => {
+    if (!vendorToken) return;
+    try {
+      const res = await fetch('/api/vendor/config', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${vendorToken}`,
+        },
+        body: JSON.stringify(cfg),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify(data.error || 'تعذر حفظ الإعدادات', 'error');
+        return;
+      }
+      setVendorConfig({
+        supportWhatsapp: String(data.supportWhatsapp || ''),
+        licenseServerUrl: String(data.licenseServerUrl || ''),
+      });
+      setSupportWhatsapp(String(data.supportWhatsapp || ''));
+      notify('تم حفظ إعدادات واتساب وخادم التراخيص', 'success');
+    } catch {
+      notify('تعذر الاتصال بالخادم', 'error');
+    }
+  };
 
   const handleSetupVendor = async (username: string, password: string, confirmPassword: string): Promise<string | null> => {
     try {
@@ -780,11 +853,50 @@ export default function App() {
     );
   };
 
+  const handleResetDemoData = () => {
+    setState((prev) => {
+      if (!prev) return prev;
+      const cleanAudit = appendAudit(
+        prev,
+        'owner',
+        'تصفير البيانات التجريبية',
+        'تم بدء متجر جديد وحذف بيانات التجربة'
+      );
+      return {
+        ...prev,
+        products: [],
+        customers: [],
+        sales: [],
+        shifts: [],
+        auditLogs: [cleanAudit],
+        nextInvoiceNumber: 1,
+      };
+    });
+    setCart([]);
+    setLastCompletedSale(null);
+    setReceiptPreviewSale(null);
+    notify('تم تصفير البيانات التجريبية — يمكنك الآن إضافة أصنافك الحقيقية', 'success');
+  };
+
   const handlePrint = () => {
     if (window.desktopAPI?.printReceipt && state) {
-      window.desktopAPI.printReceipt({ template: state.receiptSettings.template }).catch(() => {
-        window.print();
-      });
+      const pr = state.receiptSettings.printer;
+      const targetSale = receiptPreviewSale || lastCompletedSale || state.sales[0] || null;
+      window.desktopAPI
+        .printReceipt({
+          mode: pr?.mode || 'spooler',
+          template: state.receiptSettings.template,
+          printerName: pr?.printerName || '',
+          host: pr?.networkHost || '',
+          port: pr?.networkPort || 9100,
+          autoCut: pr?.autoCut !== false,
+          openDrawer: Boolean(pr?.openDrawerOnCash && targetSale?.paymentMode === 'cash'),
+          settings: state.receiptSettings,
+          sale: targetSale,
+        })
+        .catch((err) => {
+          notify(err instanceof Error ? err.message : 'تعذرت الطباعة المباشرة', 'error');
+        });
       return;
     }
     window.print();
@@ -914,6 +1026,7 @@ export default function App() {
             onOpenShiftModal={() => setShiftModalOpen(true)}
             onExportJsonBackup={handleExportJsonBackup}
             onImportJsonBackup={handleImportJsonBackup}
+            onResetDemoData={handleResetDemoData}
           />
         )}
 
@@ -921,6 +1034,7 @@ export default function App() {
           <PlansTab
             deviceId={state.deviceId}
             license={license}
+            supportWhatsapp={supportWhatsapp}
             onActivateCode={handleActivateCode}
             onCopyText={handleCopyText}
           />
@@ -932,6 +1046,8 @@ export default function App() {
             currentDeviceId={state.deviceId}
             licenses={vendorLicenses}
             loading={vendorLoading}
+            vendorConfig={vendorConfig}
+            onSaveVendorConfig={handleSaveVendorConfig}
             onGenerateLicense={handleGenerateLicense}
             onExtendLicense={handleExtendLicense}
             onRevokeLicense={handleRevokeLicense}

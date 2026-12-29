@@ -1,14 +1,19 @@
 const { app, BrowserWindow, ipcMain } = require('electron');
+const { execFileSync } = require('child_process');
 const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
+const { PosSqliteDatabase } = require('./database.cjs');
+const {
+  buildReceiptBuffer,
+  buildDrawerKickBuffer,
+  sendTcpPrint,
+} = require('./escpos.cjs');
 
 // Persistent AppData directory: %APPDATA%\MamlakatAlGhadhaPOS
 const APPDATA_DIR = path.join(app.getPath('appData'), 'MamlakatAlGhadhaPOS');
-const AUTH_FILE = path.join(APPDATA_DIR, 'auth.json');
-const STATE_FILE = path.join(APPDATA_DIR, 'pos-state.json');
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
 
 // In-memory session signing secret (per app launch)
@@ -39,57 +44,61 @@ const MIME_TYPES = {
   '.ttf': 'font/ttf',
 };
 
-function ensureAppData() {
-  if (!fs.existsSync(APPDATA_DIR)) {
-    fs.mkdirSync(APPDATA_DIR, { recursive: true });
-  }
-}
+let db = null;
+let cachedDeviceId = null;
+let embeddedServer = null;
 
-function writeJsonAtomic(filePath, data) {
-  ensureAppData();
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
-}
-
-function readJsonSafe(filePath, fallback) {
+function safeExec(command, args) {
   try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return execFileSync(command, args, {
+      encoding: 'utf8',
+      timeout: 3000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
   } catch {
-    return fallback;
+    return '';
   }
 }
 
+/**
+ * Derives a stable SHA-256 hardware Device ID using Windows MachineGuid & BIOS SerialNumber
+ * when available, falling back cleanly to OS hardware metadata.
+ */
 function getHardwareDeviceId() {
-  const fingerprint = [
+  if (cachedDeviceId) return cachedDeviceId;
+
+  const parts = [];
+  if (process.platform === 'win32') {
+    const regOut = safeExec('reg.exe', [
+      'query',
+      'HKLM\\SOFTWARE\\Microsoft\\Cryptography',
+      '/v',
+      'MachineGuid',
+    ]);
+    const guidMatch = regOut.match(/MachineGuid\s+REG_SZ\s+([A-Fa-f0-9-]+)/);
+    if (guidMatch) parts.push(guidMatch[1]);
+
+    const biosSerial = safeExec('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      '(Get-CimInstance Win32_BIOS).SerialNumber',
+    ]);
+    if (biosSerial) parts.push(biosSerial);
+  }
+
+  parts.push(
     os.hostname(),
     os.platform(),
     os.arch(),
     (os.cpus()[0] && os.cpus()[0].model) || '',
-    os.totalmem(),
-  ].join('|');
-  const hash = crypto.createHash('sha256').update(fingerprint).digest('hex').toUpperCase();
-  return `MG-${hash.slice(0, 4)}-${hash.slice(4, 8)}`;
-}
+    String(os.totalmem())
+  );
 
-function loadAuthStore() {
-  const parsed = readJsonSafe(AUTH_FILE, {});
-  return {
-    ownerPassword: parsed.ownerPassword || null,
-    vendorAccount: parsed.vendorAccount || null,
-    licenses: Array.isArray(parsed.licenses) ? parsed.licenses : [],
-    activeDeviceLicenses:
-      parsed.activeDeviceLicenses && typeof parsed.activeDeviceLicenses === 'object'
-        ? parsed.activeDeviceLicenses
-        : {},
-    updatedAt: parsed.updatedAt || new Date().toISOString(),
-  };
-}
-
-function saveAuthStore(store) {
-  store.updatedAt = new Date().toISOString();
-  writeJsonAtomic(AUTH_FILE, store);
+  const hash = crypto.createHash('sha256').update(parts.join('|')).digest('hex').toUpperCase();
+  cachedDeviceId = `MG-${hash.slice(0, 4)}-${hash.slice(4, 8)}`;
+  return cachedDeviceId;
 }
 
 function hashPassword(password) {
@@ -112,7 +121,38 @@ function timingSafeStringEqual(a, b) {
 }
 
 function hasEnvVendorCreds() {
-  return Boolean(process.env.VENDOR_USERNAME && process.env.VENDOR_USERNAME.trim() && process.env.VENDOR_PASSWORD);
+  return Boolean(
+    process.env.VENDOR_USERNAME &&
+      process.env.VENDOR_USERNAME.trim() &&
+      process.env.VENDOR_PASSWORD
+  );
+}
+
+function isSafeHttpUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== 'string') return false;
+  try {
+    const parsed = new URL(urlStr.trim());
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function getLicenseServerUrl() {
+  const envUrl = process.env.LICENSE_SERVER_URL;
+  if (envUrl && isSafeHttpUrl(envUrl)) return envUrl.trim().replace(/\/+$/, '');
+  const cfg = db ? db.getConfig() : {};
+  if (cfg.licenseServerUrl && isSafeHttpUrl(cfg.licenseServerUrl)) {
+    return cfg.licenseServerUrl.trim().replace(/\/+$/, '');
+  }
+  return '';
+}
+
+function getSupportWhatsapp() {
+  const envWa = process.env.SUPPORT_WHATSAPP;
+  if (envWa && typeof envWa === 'string') return envWa.replace(/[^\d]/g, '');
+  const cfg = db ? db.getConfig() : {};
+  return typeof cfg.supportWhatsapp === 'string' ? cfg.supportWhatsapp.replace(/[^\d]/g, '') : '';
 }
 
 function signToken(role, sub, ttlSeconds = 60 * 60 * 12) {
@@ -212,11 +252,19 @@ async function handleApiRequest(req, res, parsedUrl) {
   const method = req.method || 'GET';
 
   if (method === 'GET' && pathname === '/api/health') {
-    return sendJson(res, 200, { ok: true, version: '2.4', desktop: true });
+    return sendJson(res, 200, { ok: true, version: '2.4', desktop: true, storage: 'sqlite' });
+  }
+
+  if (method === 'GET' && pathname === '/api/config/public') {
+    return sendJson(res, 200, {
+      supportWhatsapp: getSupportWhatsapp(),
+      licenseServerConfigured: Boolean(getLicenseServerUrl()),
+      storageEngine: 'sqlite',
+    });
   }
 
   if (method === 'GET' && pathname === '/api/auth/status') {
-    const store = loadAuthStore();
+    const store = db.loadAuthStore();
     return sendJson(res, 200, {
       ownerConfigured: Boolean(store.ownerPassword),
       vendorConfigured: hasEnvVendorCreds() || Boolean(store.vendorAccount),
@@ -239,16 +287,16 @@ async function handleApiRequest(req, res, parsedUrl) {
     const confirm = typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
     if (password.length < 4) return sendJson(res, 400, { error: 'كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل' });
     if (password !== confirm) return sendJson(res, 400, { error: 'كلمتا المرور غير متطابقتين' });
-    const store = loadAuthStore();
+    const store = db.loadAuthStore();
     if (store.ownerPassword) return sendJson(res, 409, { error: 'تم إعداد كلمة مرور مالك المحل مسبقاً' });
     store.ownerPassword = hashPassword(password);
-    saveAuthStore(store);
+    db.saveAuthStore(store);
     return sendJson(res, 200, { token: signToken('owner', 'store-owner'), ownerConfigured: true });
   }
 
   if (method === 'POST' && pathname === '/api/auth/owner/login') {
     const password = typeof body.password === 'string' ? body.password : '';
-    const store = loadAuthStore();
+    const store = db.loadAuthStore();
     if (!store.ownerPassword) return sendJson(res, 400, { error: 'لم يتم تعيين كلمة مرور مالك المحل بعد' });
     if (!verifyPassword(password, store.ownerPassword)) return sendJson(res, 401, { error: 'كلمة المرور غير صحيحة' });
     return sendJson(res, 200, { token: signToken('owner', 'store-owner') });
@@ -261,12 +309,12 @@ async function handleApiRequest(req, res, parsedUrl) {
     const confirmPassword = typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
     if (newPassword.length < 4) return sendJson(res, 400, { error: 'كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل' });
     if (newPassword !== confirmPassword) return sendJson(res, 400, { error: 'كلمتا المرور الجديدتان غير متطابقتين' });
-    const store = loadAuthStore();
+    const store = db.loadAuthStore();
     if (!store.ownerPassword || !verifyPassword(currentPassword, store.ownerPassword)) {
       return sendJson(res, 401, { error: 'كلمة المرور الحالية غير صحيحة' });
     }
     store.ownerPassword = hashPassword(newPassword);
-    saveAuthStore(store);
+    db.saveAuthStore(store);
     return sendJson(res, 200, { ok: true });
   }
 
@@ -279,10 +327,10 @@ async function handleApiRequest(req, res, parsedUrl) {
     if (username.length < 3) return sendJson(res, 400, { error: 'اسم المستخدم يجب أن يكون 3 أحرف على الأقل' });
     if (password.length < 4) return sendJson(res, 400, { error: 'كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل' });
     if (password !== confirm) return sendJson(res, 400, { error: 'كلمتا المرور غير متطابقتين' });
-    const store = loadAuthStore();
+    const store = db.loadAuthStore();
     if (store.vendorAccount) return sendJson(res, 409, { error: 'تم إعداد حساب مالك التطبيق مسبقاً' });
     store.vendorAccount = { username, password: hashPassword(password) };
-    saveAuthStore(store);
+    db.saveAuthStore(store);
     return sendJson(res, 200, { token: signToken('vendor', username), username });
   }
 
@@ -297,7 +345,7 @@ async function handleApiRequest(req, res, parsedUrl) {
       }
       return sendJson(res, 401, { error: 'بيانات دخول مالك التطبيق غير صحيحة' });
     }
-    const store = loadAuthStore();
+    const store = db.loadAuthStore();
     if (!store.vendorAccount) return sendJson(res, 400, { error: 'يرجى إعداد حساب مالك التطبيق أولاً' });
     if (
       !timingSafeStringEqual(username, store.vendorAccount.username) ||
@@ -311,10 +359,51 @@ async function handleApiRequest(req, res, parsedUrl) {
     });
   }
 
-  // Licenses
+  // Vendor Config (Support WhatsApp + Remote License Server URL)
+  if (method === 'GET' && pathname === '/api/vendor/config') {
+    if (!requireRole(req, 'vendor')) return sendJson(res, 401, { error: 'Authentication required' });
+    return sendJson(res, 200, {
+      supportWhatsapp: getSupportWhatsapp(),
+      licenseServerUrl: getLicenseServerUrl(),
+    });
+  }
+
+  if (method === 'PUT' && pathname === '/api/vendor/config') {
+    if (!requireRole(req, 'vendor')) return sendJson(res, 401, { error: 'Authentication required' });
+    const supportWhatsapp =
+      typeof body.supportWhatsapp === 'string' ? body.supportWhatsapp.replace(/[^\d]/g, '').slice(0, 20) : '';
+    const rawUrl = typeof body.licenseServerUrl === 'string' ? body.licenseServerUrl.trim() : '';
+    if (rawUrl && !isSafeHttpUrl(rawUrl)) {
+      return sendJson(res, 400, { error: 'رابط خادم التراخيص يجب أن يبدأ بـ https:// أو http://' });
+    }
+    db.saveConfig({ supportWhatsapp, licenseServerUrl: rawUrl });
+    return sendJson(res, 200, { ok: true, supportWhatsapp, licenseServerUrl: rawUrl });
+  }
+
+  // License status (remote server when configured, SQLite fallback offline)
   if (method === 'GET' && pathname === '/api/license/status') {
     const deviceId = normalizeDeviceId(parsedUrl.searchParams.get('deviceId') || '');
-    const store = loadAuthStore();
+    const remoteUrl = getLicenseServerUrl();
+    if (remoteUrl && deviceId) {
+      try {
+        const resp = await fetch(`${remoteUrl}/api/license/status?deviceId=${encodeURIComponent(deviceId)}`, {
+          signal: AbortSignal.timeout(4000),
+        });
+        if (resp.ok) {
+          const remoteData = await resp.json();
+          if (remoteData && remoteData.status) {
+            db.setKv(`cached_license_${deviceId}`, remoteData);
+            db.flush();
+            return sendJson(res, 200, remoteData);
+          }
+        }
+      } catch {
+        const cached = db.getKv(`cached_license_${deviceId}`, null);
+        if (cached) return sendJson(res, 200, cached);
+      }
+    }
+
+    const store = db.loadAuthStore();
     const licenseId = deviceId ? store.activeDeviceLicenses[deviceId] : null;
     const record = licenseId ? store.licenses.find((l) => l.id === licenseId) : null;
     if (!record) return sendJson(res, 200, { status: 'trial', plan: null, expiresAt: null, code: null });
@@ -331,7 +420,28 @@ async function handleApiRequest(req, res, parsedUrl) {
     const deviceId = normalizeDeviceId(body.deviceId);
     const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
     if (!deviceId || !code) return sendJson(res, 400, { error: 'يرجى إدخال كود التفعيل مع توفر معرّف الجهاز' });
-    const store = loadAuthStore();
+
+    const remoteUrl = getLicenseServerUrl();
+    if (remoteUrl) {
+      try {
+        const resp = await fetch(`${remoteUrl}/api/license/activate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deviceId, code }),
+          signal: AbortSignal.timeout(5000),
+        });
+        const remoteData = await resp.json();
+        if (resp.ok && remoteData.license) {
+          db.setKv(`cached_license_${deviceId}`, remoteData.license);
+          db.flush();
+        }
+        return sendJson(res, resp.status, remoteData);
+      } catch {
+        return sendJson(res, 502, { error: 'تعذر الوصول إلى خادم التراخيص المركزي' });
+      }
+    }
+
+    const store = db.loadAuthStore();
     const record = store.licenses.find((l) => l.code.toUpperCase() === code);
     if (!record) return sendJson(res, 404, { error: 'كود التفعيل غير صالح أو غير مسجّل' });
     if (record.deviceId !== deviceId) return sendJson(res, 403, { error: 'هذا الكود مرتبط بمعرّف جهاز آخر' });
@@ -340,7 +450,7 @@ async function handleApiRequest(req, res, parsedUrl) {
     if (currentStatus === 'expired') return sendJson(res, 403, { error: 'انتهت صلاحية هذا الترخيص، يرجى التجديد' });
     record.activatedAt = new Date().toISOString();
     store.activeDeviceLicenses[deviceId] = record.id;
-    saveAuthStore(store);
+    db.saveAuthStore(store);
     return sendJson(res, 200, {
       ok: true,
       license: {
@@ -356,7 +466,7 @@ async function handleApiRequest(req, res, parsedUrl) {
   // Vendor License Management
   if (pathname === '/api/vendor/licenses' && method === 'GET') {
     if (!requireRole(req, 'vendor')) return sendJson(res, 401, { error: 'Authentication required' });
-    const store = loadAuthStore();
+    const store = db.loadAuthStore();
     const list = store.licenses
       .map((item) => ({ ...item, status: computeLicenseStatus(item) }))
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -386,9 +496,9 @@ async function handleApiRequest(req, res, parsedUrl) {
       activatedAt: null,
       revokedAt: null,
     };
-    const store = loadAuthStore();
+    const store = db.loadAuthStore();
     store.licenses.unshift(record);
-    saveAuthStore(store);
+    db.saveAuthStore(store);
     return sendJson(res, 201, { license: record });
   }
 
@@ -396,7 +506,7 @@ async function handleApiRequest(req, res, parsedUrl) {
   if (extendMatch && method === 'POST') {
     if (!requireRole(req, 'vendor')) return sendJson(res, 401, { error: 'Authentication required' });
     const id = decodeURIComponent(extendMatch[1]);
-    const store = loadAuthStore();
+    const store = db.loadAuthStore();
     const record = store.licenses.find((l) => l.id === id);
     if (!record) return sendJson(res, 404, { error: 'الترخيص غير موجود' });
     if (record.plan === 'lifetime') return sendJson(res, 400, { error: 'الباقة مدى الحياة لا تحتاج إلى تمديد' });
@@ -406,7 +516,7 @@ async function handleApiRequest(req, res, parsedUrl) {
         : Date.now();
     record.expiresAt = new Date(baseMs + 30 * 86400000).toISOString();
     if (record.status !== 'revoked') record.status = 'active';
-    saveAuthStore(store);
+    db.saveAuthStore(store);
     return sendJson(res, 200, { license: { ...record, status: computeLicenseStatus(record) } });
   }
 
@@ -414,18 +524,18 @@ async function handleApiRequest(req, res, parsedUrl) {
   if (revokeMatch && method === 'POST') {
     if (!requireRole(req, 'vendor')) return sendJson(res, 401, { error: 'Authentication required' });
     const id = decodeURIComponent(revokeMatch[1]);
-    const store = loadAuthStore();
+    const store = db.loadAuthStore();
     const record = store.licenses.find((l) => l.id === id);
     if (!record) return sendJson(res, 404, { error: 'الترخيص غير موجود' });
     record.status = 'revoked';
     record.revokedAt = new Date().toISOString();
-    saveAuthStore(store);
+    db.saveAuthStore(store);
     return sendJson(res, 200, { license: record });
   }
 
-  // Offline state sync
+  // SQLite state sync
   if (method === 'GET' && pathname === '/api/store/state') {
-    return sendJson(res, 200, { state: readJsonSafe(STATE_FILE, null) });
+    return sendJson(res, 200, { state: db.loadState() });
   }
 
   if (method === 'PUT' && pathname === '/api/store/state') {
@@ -433,24 +543,8 @@ async function handleApiRequest(req, res, parsedUrl) {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return sendJson(res, 400, { error: 'Invalid state payload' });
     }
-    const allowedKeys = [
-      'products',
-      'customers',
-      'sales',
-      'shifts',
-      'auditLogs',
-      'receiptSettings',
-      'theme',
-      'deviceId',
-      'nextInvoiceNumber',
-    ];
-    const sanitized = {};
-    for (const key of allowedKeys) {
-      if (key in payload) sanitized[key] = payload[key];
-    }
-    sanitized.syncedAt = new Date().toISOString();
-    writeJsonAtomic(STATE_FILE, sanitized);
-    return sendJson(res, 200, { ok: true, syncedAt: sanitized.syncedAt });
+    db.saveState(payload);
+    return sendJson(res, 200, { ok: true, syncedAt: new Date().toISOString() });
   }
 
   return sendJson(res, 404, { error: 'API route not found' });
@@ -467,7 +561,6 @@ function serveStaticFile(req, res, pathname) {
     return;
   }
 
-  // SPA fallback
   const indexHtml = path.join(DIST_DIR, 'index.html');
   if (fs.existsSync(indexHtml)) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -501,36 +594,75 @@ function startEmbeddedServer() {
 
 // IPC bridges
 ipcMain.handle('pos:get-device-id', () => getHardwareDeviceId());
-ipcMain.handle('pos:load-state', () => readJsonSafe(STATE_FILE, null));
+ipcMain.handle('pos:get-db-path', () => (db ? db.getDbPath() : ''));
+ipcMain.handle('pos:load-state', () => (db ? db.loadState() : null));
 ipcMain.handle('pos:save-state', (_event, state) => {
-  writeJsonAtomic(STATE_FILE, state);
+  if (db) db.saveState(state);
   return true;
 });
+
+ipcMain.handle('pos:list-printers', async (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || !win.webContents.getPrintersAsync) return [];
+  try {
+    const printers = await win.webContents.getPrintersAsync();
+    return printers.map((p) => ({ name: p.name, displayName: p.displayName || p.name, isDefault: Boolean(p.isDefault) }));
+  } catch {
+    return [];
+  }
+});
+
+ipcMain.handle('pos:open-drawer', async (_event, options) => {
+  const host = options && options.host;
+  const port = (options && options.port) || 9100;
+  if (!host) throw new Error('أدخل عنوان IP الطابعة الشبكية لفتح درج الكاش');
+  await sendTcpPrint({ host, port, buffer: buildDrawerKickBuffer() });
+  return true;
+});
+
 ipcMain.handle('pos:print-receipt', async (event, options) => {
+  const mode = (options && options.mode) || 'spooler';
+  const settings = (options && options.settings) || {};
+  const sale = (options && options.sale) || null;
+
+  // Direct ESC/POS TCP/9100 thermal printer
+  if (mode === 'escpos_network') {
+    const buf = buildReceiptBuffer({
+      sale,
+      settings,
+      autoCut: options.autoCut !== false,
+      openDrawer: Boolean(options.openDrawer),
+    });
+    await sendTcpPrint({
+      host: options.host,
+      port: options.port || 9100,
+      buffer: buf,
+    });
+    return true;
+  }
+
+  // Windows Spooler (silent or interactive dialog)
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win) return false;
   return new Promise((resolve) => {
-    const pageWidthMicrons =
-      options && options.template === '58mm'
-        ? 58000
-        : options && options.template === '80mm'
-        ? 80000
-        : 210000;
-    const pageHeightMicrons = options && options.template === 'a4' ? 297000 : 200000;
-    win.webContents.print(
-      {
-        silent: false,
-        printBackground: true,
-        pageSize: { width: pageWidthMicrons, height: pageHeightMicrons },
-      },
-      (success) => resolve(success)
-    );
+    const template = (options && options.template) || settings.template || '80mm';
+    const pageWidthMicrons = template === '58mm' ? 58000 : template === '80mm' ? 80000 : 210000;
+    const pageHeightMicrons = template === 'a4' ? 297000 : 200000;
+    const printOpts = {
+      silent: mode === 'silent',
+      printBackground: true,
+      pageSize: { width: pageWidthMicrons, height: pageHeightMicrons },
+    };
+    if (options && options.printerName) {
+      printOpts.deviceName = String(options.printerName);
+    }
+    win.webContents.print(printOpts, (success) => resolve(success));
   });
 });
 
-let embeddedServer = null;
-
 async function createWindow() {
+  db = await new PosSqliteDatabase(APPDATA_DIR).init();
+
   const iconPath = path.join(__dirname, 'icon.png');
   const mainWindow = new BrowserWindow({
     width: 1440,

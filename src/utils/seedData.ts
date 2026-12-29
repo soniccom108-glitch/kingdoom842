@@ -393,6 +393,15 @@ export function createSeedState(deviceId = generateBrowserDeviceId()): PosAppSta
       showQr: true,
       taxNumber: '310456789000003',
       currency: '$',
+      printer: {
+        mode: 'spooler',
+        printerName: '',
+        networkHost: '192.168.1.100',
+        networkPort: 9100,
+        autoCut: true,
+        openDrawerOnCash: false,
+        autoPrintOnSale: false,
+      },
     },
   };
 }

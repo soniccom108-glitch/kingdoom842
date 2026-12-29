@@ -3,7 +3,18 @@ export type StoreRole = 'cashier' | 'owner';
 export type TabId = 'pos' | 'inventory' | 'receipt' | 'reports' | 'plans' | 'vendor';
 export type PaymentMode = 'cash' | 'credit';
 export type ReceiptTemplate = '80mm' | '58mm' | 'a4';
+export type PrinterMode = 'spooler' | 'silent' | 'escpos_network';
 export type PlanId = 'weekly' | 'monthly' | 'yearly' | 'lifetime';
+
+export interface PrinterSettings {
+  mode: PrinterMode;
+  printerName: string;
+  networkHost: string;
+  networkPort: number;
+  autoCut: boolean;
+  openDrawerOnCash: boolean;
+  autoPrintOnSale: boolean;
+}
 
 export interface Product {
   id: string;
@@ -107,6 +118,7 @@ export interface ReceiptSettings {
   showQr: boolean;
   taxNumber: string;
   currency: string;
+  printer?: PrinterSettings;
 }
 
 export interface LicenseStatus {
@@ -128,6 +140,17 @@ export interface VendorLicenseRecord {
   expiresAt: string | null;
   activatedAt: string | null;
   revokedAt: string | null;
+}
+
+export interface PublicAppConfig {
+  supportWhatsapp: string;
+  licenseServerConfigured: boolean;
+  storageEngine?: string;
+}
+
+export interface VendorConfig {
+  supportWhatsapp: string;
+  licenseServerUrl: string;
 }
 
 export interface PosAppState {

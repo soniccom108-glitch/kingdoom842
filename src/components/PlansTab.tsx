@@ -14,6 +14,7 @@ import { buildWhatsAppUrl, formatDateTimeAr, getPlanLabel } from '../utils/posMa
 interface PlansTabProps {
   deviceId: string;
   license: LicenseStatus;
+  supportWhatsapp: string;
   onActivateCode: (code: string) => Promise<void>;
   onCopyText: (text: string, label: string) => void;
 }
@@ -60,6 +61,7 @@ const PLANS: Array<{
 export const PlansTab: React.FC<PlansTabProps> = ({
   deviceId,
   license,
+  supportWhatsapp,
   onActivateCode,
   onCopyText,
 }) => {
@@ -88,7 +90,7 @@ export const PlansTab: React.FC<PlansTabProps> = ({
   };
 
   const waMessage = `مرحباً، أرغب في تفعيل تطبيق مملكة الغذاء POS v2.4.\nالباقة المختارة: ${getPlanLabel(selectedPlan)}\nمعرّف الجهاز (Device ID): ${deviceId}`;
-  const waUrl = buildWhatsAppUrl('', waMessage);
+  const waUrl = buildWhatsAppUrl(supportWhatsapp, waMessage);
 
   return (
     <section id="tab-plans" aria-label="الباقات والتفعيل" className="space-y-6">

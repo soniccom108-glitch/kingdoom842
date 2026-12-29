@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Crown,
   KeyRound,
@@ -9,8 +9,10 @@ import {
   Copy,
   LogOut,
   RefreshCw,
+  Globe,
+  Save,
 } from 'lucide-react';
-import type { PlanId, VendorLicenseRecord } from '../types/pos';
+import type { PlanId, VendorConfig, VendorLicenseRecord } from '../types/pos';
 import { buildWhatsAppUrl, formatDateTimeAr, getPlanLabel } from '../utils/posMath';
 
 interface VendorTabProps {
@@ -18,6 +20,8 @@ interface VendorTabProps {
   currentDeviceId: string;
   licenses: VendorLicenseRecord[];
   loading: boolean;
+  vendorConfig: VendorConfig;
+  onSaveVendorConfig: (cfg: VendorConfig) => Promise<void>;
   onGenerateLicense: (payload: { deviceId: string; plan: PlanId; customerName: string }) => Promise<void>;
   onExtendLicense: (id: string) => Promise<void>;
   onRevokeLicense: (id: string) => Promise<void>;
@@ -31,6 +35,8 @@ export const VendorTab: React.FC<VendorTabProps> = ({
   currentDeviceId,
   licenses,
   loading,
+  vendorConfig,
+  onSaveVendorConfig,
   onGenerateLicense,
   onExtendLicense,
   onRevokeLicense,
@@ -42,6 +48,27 @@ export const VendorTab: React.FC<VendorTabProps> = ({
   const [plan, setPlan] = useState<PlanId>('yearly');
   const [customerName, setCustomerName] = useState('');
   const [generating, setGenerating] = useState(false);
+  const [waNumber, setWaNumber] = useState(vendorConfig.supportWhatsapp);
+  const [serverUrl, setServerUrl] = useState(vendorConfig.licenseServerUrl);
+  const [savingConfig, setSavingConfig] = useState(false);
+
+  useEffect(() => {
+    setWaNumber(vendorConfig.supportWhatsapp);
+    setServerUrl(vendorConfig.licenseServerUrl);
+  }, [vendorConfig.supportWhatsapp, vendorConfig.licenseServerUrl]);
+
+  const handleSaveConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingConfig(true);
+    try {
+      await onSaveVendorConfig({
+        supportWhatsapp: waNumber.replace(/[^\d]/g, ''),
+        licenseServerUrl: serverUrl.trim(),
+      });
+    } finally {
+      setSavingConfig(false);
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -98,6 +125,54 @@ export const VendorTab: React.FC<VendorTabProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Vendor Support & Remote License Server Settings */}
+      <form onSubmit={handleSaveConfig} className="pos-surface rounded-2xl p-5 space-y-3">
+        <div className="flex items-center gap-2">
+          <Globe className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+          <h3 className="font-extrabold text-sm">إعدادات واتساب الدعم وخادم التراخيص المركزي (اختياري)</h3>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+          <div className="md:col-span-4">
+            <label htmlFor="vnd-wa" className="block text-xs font-bold mb-1">
+              رقم واتساب الدعم (مع رمز الدولة)
+            </label>
+            <input
+              id="vnd-wa"
+              type="text"
+              dir="ltr"
+              value={waNumber}
+              onChange={(e) => setWaNumber(e.target.value)}
+              placeholder="966501234567"
+              className="pos-input w-full rounded-xl px-3 py-2 text-sm font-semibold tabular-nums"
+            />
+          </div>
+          <div className="md:col-span-6">
+            <label htmlFor="vnd-srv" className="block text-xs font-bold mb-1">
+              رابط خادم التراخيص السحابي (للتحقق عن بُعد في نسخة ويندوز)
+            </label>
+            <input
+              id="vnd-srv"
+              type="url"
+              dir="ltr"
+              value={serverUrl}
+              onChange={(e) => setServerUrl(e.target.value)}
+              placeholder="https://licenses.yourdomain.com"
+              className="pos-input w-full rounded-xl px-3 py-2 text-sm font-semibold"
+            />
+          </div>
+          <div className="md:col-span-2">
+            <button
+              type="submit"
+              disabled={savingConfig}
+              className="btn-surface w-full rounded-xl py-2 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+              {savingConfig ? '...' : 'حفظ الإعدادات'}
+            </button>
+          </div>
+        </div>
+      </form>
 
       {/* License Generator */}
       <form onSubmit={handleCreate} className="pos-surface rounded-2xl p-5 space-y-4">

@@ -1,7 +1,30 @@
-import React, { useRef } from 'react';
-import { Printer, Image as ImageIcon, Type, QrCode, RotateCcw, Trash2 } from 'lucide-react';
-import type { ReceiptSettings, ReceiptTemplate, SaleRecord } from '../types/pos';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Printer,
+  Image as ImageIcon,
+  Type,
+  QrCode,
+  RotateCcw,
+  Trash2,
+  Settings2,
+  ChevronDown,
+  ChevronUp,
+  Scissors,
+  Inbox,
+} from 'lucide-react';
+import type { PrinterMode, PrinterSettings, ReceiptSettings, ReceiptTemplate, SaleRecord } from '../types/pos';
+import type { DesktopPrinterInfo } from '../utils/storageBridge';
 import { ReceiptPaper } from './ReceiptPaper';
+
+const DEFAULT_PRINTER: PrinterSettings = {
+  mode: 'spooler',
+  printerName: '',
+  networkHost: '192.168.1.100',
+  networkPort: 9100,
+  autoCut: true,
+  openDrawerOnCash: false,
+  autoPrintOnSale: false,
+};
 
 interface ReceiptTabProps {
   settings: ReceiptSettings;
@@ -19,6 +42,37 @@ export const ReceiptTab: React.FC<ReceiptTabProps> = ({
   onNotify,
 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
+  const [printerOpen, setPrinterOpen] = useState(false);
+  const [systemPrinters, setSystemPrinters] = useState<DesktopPrinterInfo[]>([]);
+  const printer: PrinterSettings = settings.printer || DEFAULT_PRINTER;
+
+  useEffect(() => {
+    if (!printerOpen || !window.desktopAPI?.listPrinters) return;
+    window.desktopAPI
+      .listPrinters()
+      .then((list) => setSystemPrinters(Array.isArray(list) ? list : []))
+      .catch(() => {});
+  }, [printerOpen]);
+
+  const updatePrinter = (patch: Partial<PrinterSettings>) => {
+    onChangeSettings({
+      ...settings,
+      printer: { ...printer, ...patch },
+    });
+  };
+
+  const handleOpenDrawerTest = async () => {
+    if (!window.desktopAPI?.openDrawer) {
+      onNotify('فتح درج الكاش المباشر متاح داخل نسخة ويندوز (Electron)', 'info');
+      return;
+    }
+    try {
+      await window.desktopAPI.openDrawer({ host: printer.networkHost, port: printer.networkPort });
+      onNotify('تم إرسال أمر فتح درج الكاش', 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر فتح درج الكاش', 'error');
+    }
+  };
 
   const templates: Array<{ id: ReceiptTemplate; title: string; subtitle: string }> = [
     { id: '80mm', title: 'حراري 80mm', subtitle: 'الطابعة القياسية للسوبرماركت' },
@@ -281,6 +335,168 @@ export const ReceiptTab: React.FC<ReceiptTabProps> = ({
               استعادة الإعدادات الافتراضية
             </button>
           </div>
+        </div>
+
+        {/* Collapsible Thermal Printer & Cash Drawer Card */}
+        <div className="pos-surface rounded-2xl overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setPrinterOpen((v) => !v)}
+            aria-expanded={printerOpen}
+            className="w-full flex items-center justify-between px-5 py-3.5 cursor-pointer hover:bg-[var(--bg-surface-hover)] transition-colors"
+          >
+            <span className="inline-flex items-center gap-2 font-extrabold text-sm">
+              <Settings2 className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+              إعدادات الطابعة الحرارية (ESC/POS) ودرج الكاش
+            </span>
+            {printerOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </button>
+
+          {printerOpen && (
+            <div className="px-5 pb-5 pt-2 border-t space-y-3" style={{ borderColor: 'var(--border-color)' }}>
+              <div>
+                <label htmlFor="pr-mode" className="block text-xs font-bold mb-1">
+                  وضع الطباعة
+                </label>
+                <select
+                  id="pr-mode"
+                  value={printer.mode}
+                  onChange={(e) => updatePrinter({ mode: e.target.value as PrinterMode })}
+                  className="pos-input w-full rounded-xl px-3 py-2 text-sm font-bold"
+                >
+                  <option value="spooler">نافذة الطباعة القياسية (Windows Spooler)</option>
+                  <option value="silent">طباعة صامتة مباشرة عبر طابعة ويندوز</option>
+                  <option value="escpos_network">طابعة حرارية شبكية ESC/POS (TCP/9100)</option>
+                </select>
+              </div>
+
+              {printer.mode === 'silent' && (
+                <div>
+                  <label htmlFor="pr-name" className="block text-xs font-bold mb-1">
+                    اسم الطابعة المثبتة
+                  </label>
+                  {systemPrinters.length > 0 ? (
+                    <select
+                      id="pr-name"
+                      value={printer.printerName}
+                      onChange={(e) => updatePrinter({ printerName: e.target.value })}
+                      className="pos-input w-full rounded-xl px-3 py-2 text-sm font-semibold"
+                    >
+                      <option value="">الطابعة الافتراضية في ويندوز</option>
+                      {systemPrinters.map((sp) => (
+                        <option key={sp.name} value={sp.name}>
+                          {sp.displayName} {sp.isDefault ? '(افتراضية)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      id="pr-name"
+                      type="text"
+                      value={printer.printerName}
+                      onChange={(e) => updatePrinter({ printerName: e.target.value })}
+                      placeholder="اتركه فارغاً للطابعة الافتراضية"
+                      className="pos-input w-full rounded-xl px-3 py-2 text-sm font-semibold"
+                    />
+                  )}
+                </div>
+              )}
+
+              {printer.mode === 'escpos_network' && (
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="col-span-2">
+                    <label htmlFor="pr-host" className="block text-xs font-bold mb-1">
+                      عنوان IP الطابعة
+                    </label>
+                    <input
+                      id="pr-host"
+                      type="text"
+                      dir="ltr"
+                      value={printer.networkHost}
+                      onChange={(e) => updatePrinter({ networkHost: e.target.value })}
+                      placeholder="192.168.1.100"
+                      className="pos-input w-full rounded-xl px-3 py-2 text-sm font-semibold tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="pr-port" className="block text-xs font-bold mb-1">
+                      المنفذ
+                    </label>
+                    <input
+                      id="pr-port"
+                      type="number"
+                      min={1}
+                      max={65535}
+                      dir="ltr"
+                      value={printer.networkPort}
+                      onChange={(e) => updatePrinter({ networkPort: Number(e.target.value) || 9100 })}
+                      className="pos-input w-full rounded-xl px-3 py-2 text-sm font-semibold tabular-nums"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-2 text-xs font-bold">
+                <label className="flex items-center justify-between gap-2 rounded-xl border p-2.5 cursor-pointer" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-color)' }}>
+                  <span className="inline-flex items-center gap-1.5">
+                    <Printer className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                    طباعة تلقائية عند إتمام كل بيع
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={printer.autoPrintOnSale}
+                    onChange={(e) => updatePrinter({ autoPrintOnSale: e.target.checked })}
+                    className="h-4 w-4 accent-[var(--accent)] cursor-pointer"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 rounded-xl border p-2.5 cursor-pointer" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-color)' }}>
+                  <span className="inline-flex items-center gap-1.5">
+                    <Scissors className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                    قص الورق تلقائياً (ESC/POS Auto-Cut)
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={printer.autoCut}
+                    onChange={(e) => updatePrinter({ autoCut: e.target.checked })}
+                    className="h-4 w-4 accent-[var(--accent)] cursor-pointer"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 rounded-xl border p-2.5 cursor-pointer" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-color)' }}>
+                  <span className="inline-flex items-center gap-1.5">
+                    <Inbox className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                    فتح درج الكاش تلقائياً عند البيع النقدي
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={printer.openDrawerOnCash}
+                    onChange={(e) => updatePrinter({ openDrawerOnCash: e.target.checked })}
+                    className="h-4 w-4 accent-[var(--accent)] cursor-pointer"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={onPrint}
+                  className="btn-surface inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  اختبار الطباعة
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenDrawerTest}
+                  className="btn-surface inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold cursor-pointer"
+                >
+                  <Inbox className="w-3.5 h-3.5" />
+                  فتح درج الكاش
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

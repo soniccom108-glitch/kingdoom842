@@ -1,14 +1,33 @@
-import type { PosAppState } from '../types/pos';
+import type { PosAppState, PrinterMode, ReceiptSettings, SaleRecord } from '../types/pos';
 import { createSeedState, generateBrowserDeviceId } from './seedData';
 
 const STORAGE_KEY = 'mamlakat_al_ghadha_pos_v24';
+
+export interface DesktopPrinterInfo {
+  name: string;
+  displayName: string;
+  isDefault: boolean;
+}
 
 export interface DesktopBridge {
   isDesktop?: boolean;
   loadState?: () => Promise<PosAppState | null>;
   saveState?: (state: PosAppState) => Promise<void>;
   getDeviceId?: () => Promise<string>;
-  printReceipt?: (options: { template: '80mm' | '58mm' | 'a4'; html?: string; rawEscPosBase64?: string }) => Promise<boolean>;
+  getDbPath?: () => Promise<string>;
+  listPrinters?: () => Promise<DesktopPrinterInfo[]>;
+  openDrawer?: (options: { host: string; port?: number }) => Promise<boolean>;
+  printReceipt?: (options: {
+    mode?: PrinterMode;
+    template: '80mm' | '58mm' | 'a4';
+    printerName?: string;
+    host?: string;
+    port?: number;
+    autoCut?: boolean;
+    openDrawer?: boolean;
+    settings?: ReceiptSettings;
+    sale?: SaleRecord | null;
+  }) => Promise<boolean>;
 }
 
 declare global {
@@ -22,11 +41,15 @@ export function isElectronDesktop(): boolean {
 }
 
 export async function loadInitialPosState(): Promise<PosAppState> {
-  // 1. Native Windows Desktop SQLite bridge (when wrapped via Electron/Tauri/WebView2)
+  // 1. Native Windows Desktop SQLite bridge
   if (window.desktopAPI?.loadState) {
     try {
       const nativeState = await window.desktopAPI.loadState();
       if (nativeState && Array.isArray(nativeState.products)) {
+        if (window.desktopAPI.getDeviceId) {
+          const hwId = await window.desktopAPI.getDeviceId().catch(() => '');
+          if (hwId) nativeState.deviceId = hwId;
+        }
         return nativeState;
       }
     } catch {
@@ -49,7 +72,6 @@ export async function loadInitialPosState(): Promise<PosAppState> {
   }
 
   if (localState) {
-    // Ensure deviceId comes from hardware bridge if running on desktop
     if (window.desktopAPI?.getDeviceId) {
       try {
         const hwId = await window.desktopAPI.getDeviceId();

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Lock,
   TrendingUp,
@@ -12,6 +12,7 @@ import {
   History,
   KeyRound,
   ArrowLeftRight,
+  RotateCcw,
 } from 'lucide-react';
 import type { AuditLogEntry, Product, SaleRecord, ShiftRecord, StoreRole } from '../types/pos';
 import { computeSalesKpis, formatCurrency, formatDateTimeAr, getStockAlerts } from '../utils/posMath';
@@ -28,6 +29,7 @@ interface ReportsTabProps {
   onOpenShiftModal: () => void;
   onExportJsonBackup: () => void;
   onImportJsonBackup: (file: File) => void;
+  onResetDemoData: () => void;
 }
 
 export const ReportsTab: React.FC<ReportsTabProps> = ({
@@ -42,8 +44,10 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
   onOpenShiftModal,
   onExportJsonBackup,
   onImportJsonBackup,
+  onResetDemoData,
 }) => {
   const backupFileRef = useRef<HTMLInputElement>(null);
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   const kpis = useMemo(() => computeSalesKpis(sales), [sales]);
   const alerts = useMemo(() => getStockAlerts(products), [products]);
@@ -134,8 +138,53 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
             <KeyRound className="w-4 h-4" />
             تغيير كلمة المرور
           </button>
+          <button
+            type="button"
+            onClick={() => setConfirmResetOpen(true)}
+            className="btn-danger-soft inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-sm font-bold cursor-pointer"
+          >
+            <RotateCcw className="w-4 h-4" />
+            بدء متجر جديد
+          </button>
         </div>
       </div>
+
+      {confirmResetOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="تأكيد تصفير بيانات التجربة"
+        >
+          <div className="pos-surface animate-modal-in max-w-md w-full rounded-2xl p-6 space-y-4">
+            <h3 className="text-lg font-extrabold" style={{ color: 'var(--danger)' }}>
+              تصفير البيانات التجريبية وبدء متجر جديد؟
+            </h3>
+            <p className="text-sm leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+              سيتم حذف المنتجات والمبيعات والديون التجريبية الحالية للبدء ببيانات متجرك الحقيقية. ننصح بأخذ نسخة احتياطية JSON قبل المتابعة.
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmResetOpen(false)}
+                className="btn-surface rounded-xl px-4 py-2 text-sm font-bold cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmResetOpen(false);
+                  onResetDemoData();
+                }}
+                className="btn-danger-soft rounded-xl px-5 py-2 text-sm font-extrabold cursor-pointer"
+              >
+                نعم، ابدأ متجراً نظيفاً
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 4 KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">

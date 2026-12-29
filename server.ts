@@ -47,7 +47,21 @@ interface AuthStore {
   } | null;
   licenses: LicenseRecord[];
   activeDeviceLicenses: Record<string, string>; // deviceId -> license id
+  config?: {
+    supportWhatsapp: string;
+    licenseServerUrl: string;
+  };
   updatedAt: string;
+}
+
+function isSafeHttpUrl(urlStr: string): boolean {
+  if (!urlStr) return false;
+  try {
+    const parsed = new URL(urlStr.trim());
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
 }
 
 const PLAN_DAYS: Record<PlanId, number | null> = {
@@ -112,6 +126,13 @@ function loadAuthStore(): AuthStore {
       parsed.activeDeviceLicenses && typeof parsed.activeDeviceLicenses === 'object'
         ? parsed.activeDeviceLicenses
         : {},
+    config:
+      parsed.config && typeof parsed.config === 'object'
+        ? {
+            supportWhatsapp: String(parsed.config.supportWhatsapp || ''),
+            licenseServerUrl: String(parsed.config.licenseServerUrl || ''),
+          }
+        : { supportWhatsapp: '', licenseServerUrl: '' },
     updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
   };
 }
@@ -248,6 +269,44 @@ async function createApp(): Promise<void> {
   // Health
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, version: '2.4' });
+  });
+
+  // Public non-sensitive app configuration
+  app.get('/api/config/public', (_req, res) => {
+    const store = loadAuthStore();
+    const envWa = (process.env.SUPPORT_WHATSAPP || '').replace(/[^\d]/g, '');
+    const wa = envWa || (store.config?.supportWhatsapp || '').replace(/[^\d]/g, '');
+    const licenseUrl = (process.env.LICENSE_SERVER_URL || store.config?.licenseServerUrl || '').trim();
+    res.json({
+      supportWhatsapp: wa,
+      licenseServerConfigured: isSafeHttpUrl(licenseUrl),
+      storageEngine: 'json-server',
+    });
+  });
+
+  // Vendor configuration management
+  app.get('/api/vendor/config', requireRole('vendor'), (_req, res) => {
+    const store = loadAuthStore();
+    res.json({
+      supportWhatsapp: (process.env.SUPPORT_WHATSAPP || store.config?.supportWhatsapp || '').replace(/[^\d]/g, ''),
+      licenseServerUrl: (process.env.LICENSE_SERVER_URL || store.config?.licenseServerUrl || '').trim(),
+    });
+  });
+
+  app.put('/api/vendor/config', requireRole('vendor'), (req, res) => {
+    const supportWhatsapp =
+      typeof req.body?.supportWhatsapp === 'string'
+        ? req.body.supportWhatsapp.replace(/[^\d]/g, '').slice(0, 20)
+        : '';
+    const rawUrl = typeof req.body?.licenseServerUrl === 'string' ? req.body.licenseServerUrl.trim() : '';
+    if (rawUrl && !isSafeHttpUrl(rawUrl)) {
+      res.status(400).json({ error: 'رابط خادم التراخيص يجب أن يبدأ بـ https:// أو http://' });
+      return;
+    }
+    const store = loadAuthStore();
+    store.config = { supportWhatsapp, licenseServerUrl: rawUrl };
+    saveAuthStore(store);
+    res.json({ ok: true, supportWhatsapp, licenseServerUrl: rawUrl });
   });
 
   // ---------- AUTH STATUS ----------

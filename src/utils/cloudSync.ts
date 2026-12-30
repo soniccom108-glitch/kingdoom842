@@ -198,7 +198,7 @@ export function buildStoreCloudPayload(ownerId: string, state: PosAppState) {
     address: clampStr(s.address, 200),
     footerNote: clampStr(s.footerNote, 300),
     taxNumber: clampStr(s.taxNumber, 60),
-    currency: clampStr(s.currency, 12, '$') || '$',
+    currency: clampStr(s.currency, 12),
     template: validTemplate(s.template),
     showQr: Boolean(s.showQr),
     nextInvoiceNumber: Math.max(1, Math.floor(clampNum(state.nextInvoiceNumber, 1, 100000000, 1))),
@@ -566,7 +566,7 @@ export function mergeLocalAndCloudState(
           address: meta.address ?? local.receiptSettings.address,
           footerNote: meta.footerNote ?? local.receiptSettings.footerNote,
           taxNumber: meta.taxNumber ?? local.receiptSettings.taxNumber,
-          currency: meta.currency || local.receiptSettings.currency,
+          currency: meta.currency ?? local.receiptSettings.currency,
           primaryDecimals: meta.primaryDecimals ?? local.receiptSettings.primaryDecimals,
           secondaryCurrency: meta.secondaryCurrency ?? local.receiptSettings.secondaryCurrency,
           secondaryDecimals: meta.secondaryDecimals ?? local.receiptSettings.secondaryDecimals,
@@ -660,7 +660,7 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
     address: String(storeData.address || ''),
     footerNote: String(storeData.footerNote || ''),
     taxNumber: String(storeData.taxNumber || ''),
-    currency: String(storeData.currency || '$'),
+    currency: String(storeData.currency ?? ''),
     primaryDecimals:
       typeof storeData.primaryDecimals === 'number' ? storeData.primaryDecimals : undefined,
     secondaryCurrency:

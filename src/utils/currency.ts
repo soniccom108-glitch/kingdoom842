@@ -86,7 +86,8 @@ export function buildSaleCurrencySnapshot(
   >
 ): SaleCurrencySnapshot {
   const primaryDecimals = normalizeDecimals(settings.primaryDecimals, 2);
-  const primaryCurrency = (settings.currency || '').trim() || 'USD';
+  // An empty currency remains empty until the user configures one; never silently assume USD or another currency.
+  const primaryCurrency = (settings.currency || '').trim();
 
   if (!isDualCurrencyEnabled(settings)) {
     return {
@@ -129,7 +130,8 @@ export function getSaleCurrencyDisplay(
   secondaryPaidAmount: number;
   secondaryChangeAmount: number;
 } {
-  const fallbackCurrency = (fallbackSettings.currency || '').trim() || 'USD';
+  // Do not infer a currency when neither the historical sale nor settings specify one.
+  const fallbackCurrency = (fallbackSettings.currency || '').trim();
   const fallbackDecimals = normalizeDecimals(fallbackSettings.primaryDecimals, 2);
 
   if (!sale) {

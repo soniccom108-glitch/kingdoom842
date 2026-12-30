@@ -59,6 +59,7 @@ interface StoreSyncSnapshot {
   customers: Map<string, { json: string; createdAt: Timestamp | null }>;
   sales: Map<string, { json: string; createdAt: Timestamp | null }>;
   shifts: Map<string, { json: string; createdAt: Timestamp | null }>;
+  canDeleteMissing: boolean;
 }
 
 let activeSnapshot: StoreSyncSnapshot | null = null;
@@ -198,6 +199,7 @@ function emptySnapshot(uid: string): StoreSyncSnapshot {
     customers: new Map(),
     sales: new Map(),
     shifts: new Map(),
+    canDeleteMissing: false,
   };
 }
 
@@ -218,6 +220,7 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
 
   const storeData = storeSnap.data();
   const snap = emptySnapshot(safeUid);
+  let canDeleteMissing = true;
   snap.storeCreatedAt = storeData.createdAt instanceof Timestamp ? storeData.createdAt : null;
 
   const receiptMeta = {
@@ -245,6 +248,7 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
       limit(MAX_PRODUCTS_SYNC)
     );
     const docs = await getDocs(q);
+    if (docs.size >= MAX_PRODUCTS_SYNC) canDeleteMissing = false;
     docs.forEach((d) => {
       const data = d.data();
       const prod: Product = {
@@ -266,6 +270,7 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
       });
     });
   } catch (error) {
+    canDeleteMissing = false;
     handleFirestoreError(error, OperationType.LIST, `${storePath}/products`);
   }
 
@@ -277,6 +282,7 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
       limit(MAX_CUSTOMERS_SYNC)
     );
     const docs = await getDocs(q);
+    if (docs.size >= MAX_CUSTOMERS_SYNC) canDeleteMissing = false;
     docs.forEach((d) => {
       const data = d.data();
       const cust: Customer = {
@@ -302,6 +308,7 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
       });
     });
   } catch (error) {
+    canDeleteMissing = false;
     handleFirestoreError(error, OperationType.LIST, `${storePath}/customers`);
   }
 
@@ -313,6 +320,7 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
       limit(MAX_SALES_SYNC)
     );
     const docs = await getDocs(q);
+    if (docs.size >= MAX_SALES_SYNC) canDeleteMissing = false;
     docs.forEach((d) => {
       const data = d.data();
       const sale: SaleRecord = {
@@ -343,6 +351,7 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
     });
     sales.sort((a, b) => b.invoiceNumber - a.invoiceNumber);
   } catch (error) {
+    canDeleteMissing = false;
     handleFirestoreError(error, OperationType.LIST, `${storePath}/sales`);
   }
 
@@ -354,6 +363,7 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
       limit(MAX_SHIFTS_SYNC)
     );
     const docs = await getDocs(q);
+    if (docs.size >= MAX_SHIFTS_SYNC) canDeleteMissing = false;
     docs.forEach((d) => {
       const data = d.data();
       const shift: ShiftRecord = {
@@ -377,9 +387,11 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
     });
     shifts.sort((a, b) => b.closedAt.localeCompare(a.closedAt));
   } catch (error) {
+    canDeleteMissing = false;
     handleFirestoreError(error, OperationType.LIST, `${storePath}/shifts`);
   }
 
+  snap.canDeleteMissing = canDeleteMissing;
   activeSnapshot = snap;
   return {
     exists: true,
@@ -497,7 +509,7 @@ export async function pushStoreToCloud(uid: string, state: PosAppState): Promise
     }
     nextProducts.set(id, { json, createdAt: prev?.createdAt || Timestamp.now() });
   }
-  for (const prevId of snap.products.keys()) {
+  if (snap.canDeleteMissing) for (const prevId of snap.products.keys()) {
     if (!nextProducts.has(prevId)) {
       ops.push({ type: 'delete', refPath: ['stores', safeUid, 'products', prevId] });
     }
@@ -533,7 +545,7 @@ export async function pushStoreToCloud(uid: string, state: PosAppState): Promise
     }
     nextCustomers.set(id, { json, createdAt: prev?.createdAt || Timestamp.now() });
   }
-  for (const prevId of snap.customers.keys()) {
+  if (snap.canDeleteMissing) for (const prevId of snap.customers.keys()) {
     if (!nextCustomers.has(prevId)) {
       ops.push({ type: 'delete', refPath: ['stores', safeUid, 'customers', prevId] });
     }
@@ -560,7 +572,7 @@ export async function pushStoreToCloud(uid: string, state: PosAppState): Promise
     }
     nextSales.set(id, { json: prev?.json || json, createdAt: prev?.createdAt || Timestamp.now() });
   }
-  for (const prevId of snap.sales.keys()) {
+  if (snap.canDeleteMissing) for (const prevId of snap.sales.keys()) {
     if (!nextSales.has(prevId)) {
       ops.push({ type: 'delete', refPath: ['stores', safeUid, 'sales', prevId] });
     }
@@ -586,7 +598,7 @@ export async function pushStoreToCloud(uid: string, state: PosAppState): Promise
     }
     nextShifts.set(id, { json: prev?.json || json, createdAt: prev?.createdAt || Timestamp.now() });
   }
-  for (const prevId of snap.shifts.keys()) {
+  if (snap.canDeleteMissing) for (const prevId of snap.shifts.keys()) {
     if (!nextShifts.has(prevId)) {
       ops.push({ type: 'delete', refPath: ['stores', safeUid, 'shifts', prevId] });
     }

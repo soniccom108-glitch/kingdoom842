@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - master
+      - fixes/final-audit
     tags:
       - "v*"
   workflow_dispatch:

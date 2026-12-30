@@ -123,3 +123,50 @@ test('getSaleCurrencyDisplay preserves historical invoice rate and values after 
   assert.equal(display.exchangeRate, 14000);
   assert.equal(display.secondaryTotal, 140000);
 });
+
+test('missing or empty currency settings never assume USD or $', () => {
+  const emptySnap = buildSaleCurrencySnapshot(
+    { subtotal: 50, discount: 0, total: 50, paidAmount: 50, changeAmount: 0 },
+    {
+      currency: '',
+      primaryDecimals: 2,
+      secondaryCurrency: '',
+      secondaryDecimals: 0,
+      exchangeRate: 1,
+      showDualCurrency: false,
+    }
+  );
+  assert.equal(emptySnap.currency, '');
+  assert.equal(formatMoney(50, emptySnap.currency, emptySnap.primaryDecimals), '50.00');
+
+  const whitespaceSnap = buildSaleCurrencySnapshot(
+    { subtotal: 10, discount: 0, total: 10, paidAmount: 10, changeAmount: 0 },
+    { currency: '   ', primaryDecimals: 3 }
+  );
+  assert.equal(whitespaceSnap.currency, '');
+
+  const displayEmpty = getSaleCurrencyDisplay(null, { currency: '', primaryDecimals: 2 });
+  assert.equal(displayEmpty.currency, '');
+  assert.equal(displayEmpty.hasSecondary, false);
+
+  const saleNoCurrency: SaleRecord = {
+    id: 's-empty-cur',
+    invoiceNumber: 2,
+    createdAt: '2026-12-30T00:00:00Z',
+    paymentMode: 'cash',
+    items: [{ productId: 'p1', name: 'خبز', qty: 1, price: 10, cost: 5, lineTotal: 10, lineProfit: 5 }],
+    subtotal: 10,
+    discount: 0,
+    total: 10,
+    totalCost: 5,
+    netProfit: 5,
+    paidAmount: 10,
+    changeAmount: 0,
+    cashierRole: 'cashier',
+  };
+  const displayFromSale = getSaleCurrencyDisplay(saleNoCurrency, { currency: '   ', primaryDecimals: 2 });
+  assert.equal(displayFromSale.currency, '');
+  assert.equal(displayFromSale.currency.includes('USD'), false);
+  assert.equal(displayFromSale.currency.includes('$'), false);
+});
+

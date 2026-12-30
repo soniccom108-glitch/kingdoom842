@@ -610,5 +610,69 @@ test('financial helpers respect configurable 0-decimal and 3-decimal currencies'
   assert.equal(computeShiftWindowSales(sypSales, [], 0).cashSales, 4300);
 });
 
+test('sanitizeRestoredState preserves 3-decimal sale precision and empty currency never prints $', async () => {
+  const { formatCurrency } = await import('./posMath');
+  assert.equal(formatCurrency(12.5, '', 2), '12.50');
+  assert.equal(formatCurrency(12.5), '12.50');
+
+  const fallback: PosAppState = {
+    products: [],
+    customers: [],
+    sales: [],
+    shifts: [],
+    auditLogs: [],
+    receiptSettings: {
+      template: '80mm',
+      shopName: 'متجر',
+      logoMode: 'text',
+      logoText: 'م',
+      logoImageDataUrl: '',
+      phone: '',
+      address: '',
+      footerNote: '',
+      showQr: true,
+      taxNumber: '',
+      currency: '',
+      primaryDecimals: 2,
+    },
+    theme: 'dark',
+    deviceId: 'D-KEEP',
+    nextInvoiceNumber: 1,
+  };
+  const restored = sanitizeRestoredState(
+    {
+      products: [],
+      customers: [],
+      shifts: [],
+      sales: [
+        {
+          id: 's-kwd',
+          invoiceNumber: 5,
+          createdAt: '2026-12-30T10:00:00Z',
+          paymentMode: 'cash',
+          items: [{ productId: 'p1', name: 'عطر', qty: 1, price: 1.255, cost: 0.75, lineTotal: 1.255, lineProfit: 0.505 }],
+          subtotal: 1.255,
+          discount: 0,
+          total: 1.255,
+          totalCost: 0.75,
+          netProfit: 0.505,
+          paidAmount: 2,
+          changeAmount: 0.745,
+          cashierRole: 'cashier',
+          currency: 'KWD',
+          primaryDecimals: 3,
+        },
+      ],
+    },
+    fallback
+  );
+  assert.equal(restored.ok, true);
+  if (!restored.ok) return;
+  assert.equal(restored.state.sales[0].total, 1.255);
+  assert.equal(restored.state.sales[0].changeAmount, 0.745);
+  assert.equal(restored.state.sales[0].currency, 'KWD');
+});
+
+
 
 

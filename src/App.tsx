@@ -209,7 +209,7 @@ export default function App() {
     if (!saveRes.ok && saveRes.error) {
       notify(saveRes.error, 'error');
     }
-    scheduleServerSync(state);
+    scheduleServerSync(state, ownerToken);
 
     if (!cloudUser || initialCloudSyncDoneRef.current !== cloudUser.uid) {
       return;
@@ -278,7 +278,7 @@ export default function App() {
         window.clearTimeout(cloudPushTimerRef.current);
       }
     };
-  }, [state, cloudUser, notify]);
+  }, [state, cloudUser, ownerToken, notify]);
 
   // Listen to Firebase Google Auth state for Cloud Sync
   useEffect(() => {
@@ -1522,6 +1522,15 @@ export default function App() {
           openDrawer: Boolean(pr?.openDrawerOnCash && targetSale?.paymentMode === 'cash'),
           settings: state.receiptSettings,
           sale: targetSale,
+        })
+        .then((res) => {
+          const verifiedPhysical =
+            typeof res === 'object' && res !== null && Boolean(res.verifiedPhysical);
+          if (verifiedPhysical) {
+            notify('تمت طباعة الفاتورة بنجاح', 'success');
+          } else {
+            notify('تم إرسال الفاتورة إلى الطابعة — يرجى التأكد من خروج الورقة', 'info');
+          }
         })
         .catch((err) => {
           notify(err instanceof Error ? err.message : 'تعذرت الطباعة المباشرة', 'error');

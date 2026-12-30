@@ -556,7 +556,7 @@ export const PosTab: React.FC<PosTabProps> = ({
 
               <div className="flex items-center justify-between gap-3">
                 <label htmlFor="pos-discount" style={{ color: 'var(--text-secondary)' }}>
-                  الخصم ({currency})
+                  {currency.trim() ? `الخصم (${currency.trim()})` : 'الخصم'}
                 </label>
                 <input
                   id="pos-discount"

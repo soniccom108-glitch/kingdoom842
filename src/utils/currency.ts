@@ -86,7 +86,7 @@ export function buildSaleCurrencySnapshot(
   >
 ): SaleCurrencySnapshot {
   const primaryDecimals = normalizeDecimals(settings.primaryDecimals, 2);
-  const primaryCurrency = (settings.currency || '').trim() || 'USD';
+  const primaryCurrency = (settings.currency || '').trim();
 
   if (!isDualCurrencyEnabled(settings)) {
     return {
@@ -129,7 +129,7 @@ export function getSaleCurrencyDisplay(
   secondaryPaidAmount: number;
   secondaryChangeAmount: number;
 } {
-  const fallbackCurrency = (fallbackSettings.currency || '').trim() || 'USD';
+  const fallbackCurrency = (fallbackSettings.currency || '').trim();
   const fallbackDecimals = normalizeDecimals(fallbackSettings.primaryDecimals, 2);
 
   if (!sale) {

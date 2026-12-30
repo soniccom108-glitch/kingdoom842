@@ -60,7 +60,7 @@ service cloud.firestore {
         && data.address is string && data.address.size() <= 200
         && data.footerNote is string && data.footerNote.size() <= 300
         && data.taxNumber is string && data.taxNumber.size() <= 60
-        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 12
+        && data.currency is string && data.currency.size() <= 12
         && data.template in ['80mm', '58mm', 'a4']
         && data.showQr is bool
         && isValidNumberRange(data.nextInvoiceNumber, 1, 100000000)

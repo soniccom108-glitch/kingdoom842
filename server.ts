@@ -949,13 +949,13 @@ async function createApp(): Promise<void> {
     res.json({ ok: true, license: verified.license });
   });
 
-  // ---------- OFFLINE-FIRST STATE BACKUP SYNC ----------
-  app.get('/api/store/state', (_req, res) => {
+  // ---------- OFFLINE-FIRST STATE BACKUP SYNC (AUTH PROTECTED) ----------
+  app.get('/api/store/state', requireAuth, (_req, res) => {
     const state = readJsonSafe<Record<string, unknown> | null>(STATE_FILE, null);
     res.json({ state });
   });
 
-  app.put('/api/store/state', (req, res) => {
+  app.put('/api/store/state', requireAuth, (req, res) => {
     const payload = req.body?.state;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       res.status(400).json({ error: 'Invalid state payload' });

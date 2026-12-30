@@ -70,7 +70,23 @@ const MIME_TYPES = {
 let db = null;
 let cachedDeviceId = null;
 let embeddedServer = null;
+let trustedAppOrigin = null;
 let shutdownCompleted = false;
+
+function assertTrustedIpcSender(event) {
+  if (!trustedAppOrigin) return;
+  const senderUrl = (event && event.senderFrame && event.senderFrame.url) || '';
+  if (!senderUrl) {
+    throw new Error('طلب غير مصرح به');
+  }
+  try {
+    if (new URL(senderUrl).origin !== trustedAppOrigin) {
+      throw new Error('مصدر الطلب غير موثوق');
+    }
+  } catch {
+    throw new Error('مصدر الطلب غير موثوق');
+  }
+}
 
 function safeLogError(label, err) {
   const message = err instanceof Error ? err.message : String(err || 'unknown error');
@@ -831,12 +847,16 @@ async function handleApiRequest(req, res, parsedUrl) {
     return sendJson(res, 200, { ok: true, license: verified.license });
   }
 
-  // SQLite state sync
+  // SQLite state sync (auth protected on embedded HTTP server)
   if (method === 'GET' && pathname === '/api/store/state') {
+    const auth = resolveSessionUser(req);
+    if (!auth) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول أولاً' });
     return sendJson(res, 200, { state: db.loadState() });
   }
 
   if (method === 'PUT' && pathname === '/api/store/state') {
+    const auth = resolveSessionUser(req);
+    if (!auth) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول أولاً' });
     const payload = body.state;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return sendJson(res, 400, { error: 'Invalid state payload' });
@@ -937,23 +957,38 @@ function startEmbeddedServer() {
   });
 }
 
-// IPC bridges (strictly validated)
-ipcMain.handle('pos:get-device-id', () => getHardwareDeviceId());
-ipcMain.handle('pos:get-db-path', () => (db ? db.getDbPath() : ''));
-ipcMain.handle('pos:load-state', () => (db ? db.loadState() : null));
-ipcMain.handle('pos:save-state', (_event, state) => {
+// IPC bridges (strictly origin- and payload-validated)
+ipcMain.handle('pos:get-device-id', (event) => {
+  assertTrustedIpcSender(event);
+  return getHardwareDeviceId();
+});
+ipcMain.handle('pos:get-db-path', (event) => {
+  assertTrustedIpcSender(event);
+  return db ? db.getDbPath() : '';
+});
+ipcMain.handle('pos:load-state', (event) => {
+  assertTrustedIpcSender(event);
+  return db ? db.loadState() : null;
+});
+ipcMain.handle('pos:save-state', (event, state) => {
+  assertTrustedIpcSender(event);
   if (!state || typeof state !== 'object' || Array.isArray(state)) {
     throw new Error('بيانات الحفظ غير صالحة');
   }
   if (db) db.saveState(state);
   return true;
 });
-ipcMain.handle('pos:create-backup', (_event, label) => {
+ipcMain.handle('pos:create-backup', (event, label) => {
+  assertTrustedIpcSender(event);
   if (!db) throw new Error('قاعدة البيانات غير جاهزة');
   return db.createBackup(typeof label === 'string' ? label : 'manual');
 });
-ipcMain.handle('pos:list-backups', () => (db ? db.listBackups() : []));
-ipcMain.handle('pos:restore-backup', (_event, fileName) => {
+ipcMain.handle('pos:list-backups', (event) => {
+  assertTrustedIpcSender(event);
+  return db ? db.listBackups() : [];
+});
+ipcMain.handle('pos:restore-backup', (event, fileName) => {
+  assertTrustedIpcSender(event);
   if (!db) throw new Error('قاعدة البيانات غير جاهزة');
   if (typeof fileName !== 'string' || !fileName.trim()) {
     throw new Error('اسم ملف النسخة الاحتياطية غير صالح');
@@ -962,6 +997,7 @@ ipcMain.handle('pos:restore-backup', (_event, fileName) => {
 });
 
 ipcMain.handle('pos:list-printers', async (event) => {
+  assertTrustedIpcSender(event);
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win || !win.webContents.getPrintersAsync) return [];
   try {
@@ -972,18 +1008,22 @@ ipcMain.handle('pos:list-printers', async (event) => {
   }
 });
 
-ipcMain.handle('pos:open-drawer', async (_event, options) => {
+ipcMain.handle('pos:open-drawer', async (event, options) => {
+  assertTrustedIpcSender(event);
   const host = options && options.host;
-  const port = (options && options.port) || 9100;
+  const port = Number((options && options.port) || 9100);
   if (!host) throw new Error('أدخل عنوان IP الطابعة الشبكية لفتح درج الكاش');
   await sendTcpPrint({ host, port, buffer: buildDrawerKickBuffer() });
-  return true;
+  return { ok: true, delivery: 'network_sent', verifiedPhysical: false };
 });
 
 ipcMain.handle('pos:print-receipt', async (event, options) => {
-  const mode = (options && options.mode) || 'spooler';
-  const settings = (options && options.settings) || {};
-  const sale = (options && options.sale) || null;
+  assertTrustedIpcSender(event);
+  const rawMode = options && options.mode;
+  const mode =
+    rawMode === 'silent' || rawMode === 'escpos_network' ? rawMode : 'spooler';
+  const settings = options && options.settings && typeof options.settings === 'object' ? options.settings : {};
+  const sale = options && options.sale && typeof options.sale === 'object' ? options.sale : null;
 
   if (mode === 'escpos_network') {
     const buf = buildReceiptBuffer({
@@ -994,16 +1034,27 @@ ipcMain.handle('pos:print-receipt', async (event, options) => {
     });
     await sendTcpPrint({
       host: options.host,
-      port: options.port || 9100,
+      port: Number(options.port || 9100),
       buffer: buf,
     });
-    return true;
+    return { ok: true, delivery: 'network_sent', verifiedPhysical: false };
   }
 
   const win = BrowserWindow.fromWebContents(event.sender);
-  if (!win) return false;
+  if (!win) {
+    throw new Error('نافذة الطباعة غير متاحة');
+  }
+  const requestedPrinter = options && options.printerName ? String(options.printerName).trim() : '';
+  if (mode === 'silent' && requestedPrinter && win.webContents.getPrintersAsync) {
+    const available = await win.webContents.getPrintersAsync().catch(() => []);
+    const found = available.some((p) => p.name === requestedPrinter || p.displayName === requestedPrinter);
+    if (!found) {
+      throw new Error(`الطابعة "${requestedPrinter}" غير متصلة أو غير معرفة على الجهاز`);
+    }
+  }
   return new Promise((resolve, reject) => {
-    const template = (options && options.template) || settings.template || '80mm';
+    const rawTemplate = (options && options.template) || settings.template || '80mm';
+    const template = rawTemplate === '58mm' || rawTemplate === 'a4' ? rawTemplate : '80mm';
     const itemCount = sale && Array.isArray(sale.items) ? sale.items.length : 4;
     const pageWidthMicrons = template === '58mm' ? 58000 : template === '80mm' ? 80000 : 210000;
     const pageHeightMicrons =
@@ -1015,12 +1066,15 @@ ipcMain.handle('pos:print-receipt', async (event, options) => {
       printBackground: true,
       pageSize: { width: pageWidthMicrons, height: pageHeightMicrons },
     };
-    if (options && options.printerName) {
-      printOpts.deviceName = String(options.printerName);
+    if (requestedPrinter) {
+      printOpts.deviceName = requestedPrinter;
     }
     win.webContents.print(printOpts, (success, failureReason) => {
-      if (success) resolve(true);
-      else reject(new Error(failureReason ? `فشلت الطباعة: ${failureReason}` : 'تم إلغاء الطباعة أو تعذر الاتصال بالطابعة'));
+      if (success) {
+        resolve({ ok: true, delivery: 'spooler_accepted', verifiedPhysical: false });
+      } else {
+        reject(new Error(failureReason ? `فشلت الطباعة: ${failureReason}` : 'تم إلغاء الطباعة أو تعذر الاتصال بالطابعة'));
+      }
     });
   });
 });
@@ -1077,6 +1131,7 @@ async function createWindow() {
       })();
 
   const allowedOrigin = new URL(targetUrl).origin;
+  trustedAppOrigin = allowedOrigin;
 
   // Lock down arbitrary navigation and popups; allow WhatsApp externally and sandboxed Firebase Google Auth popups
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {

@@ -9,6 +9,12 @@ export interface DesktopPrinterInfo {
   isDefault: boolean;
 }
 
+export interface PrintDispatchResult {
+  ok: boolean;
+  delivery?: 'network_sent' | 'spooler_accepted';
+  verifiedPhysical?: boolean;
+}
+
 export interface DesktopBridge {
   isDesktop?: boolean;
   loadState?: () => Promise<PosAppState | null>;
@@ -16,7 +22,7 @@ export interface DesktopBridge {
   getDeviceId?: () => Promise<string>;
   getDbPath?: () => Promise<string>;
   listPrinters?: () => Promise<DesktopPrinterInfo[]>;
-  openDrawer?: (options: { host: string; port?: number }) => Promise<boolean>;
+  openDrawer?: (options: { host: string; port?: number }) => Promise<boolean | PrintDispatchResult>;
   createBackup?: (label?: string) => Promise<{ fileName: string; path: string; createdAt: string }>;
   listBackups?: () => Promise<string[]>;
   restoreBackup?: (fileName: string) => Promise<boolean>;
@@ -30,7 +36,7 @@ export interface DesktopBridge {
     openDrawer?: boolean;
     settings?: ReceiptSettings;
     sale?: SaleRecord | null;
-  }) => Promise<boolean>;
+  }) => Promise<boolean | PrintDispatchResult>;
 }
 
 export interface SaveStateResult {
@@ -48,7 +54,7 @@ export function isElectronDesktop(): boolean {
   return Boolean(window.desktopAPI?.isDesktop);
 }
 
-export async function loadInitialPosState(): Promise<PosAppState> {
+export async function loadInitialPosState(authToken?: string | null): Promise<PosAppState> {
   // 1. Native Windows Desktop SQLite bridge
   if (window.desktopAPI?.loadState) {
     try {
@@ -91,26 +97,30 @@ export async function loadInitialPosState(): Promise<PosAppState> {
     return localState;
   }
 
-  // 3. Server backup state if localStorage is empty
-  try {
-    const res = await fetch('/api/store/state');
-    if (res.ok) {
-      const data = (await res.json()) as { state?: PosAppState | null };
-      if (data.state && Array.isArray(data.state.products)) {
-        if (window.desktopAPI?.getDeviceId) {
-          try {
-            const hwId = await window.desktopAPI.getDeviceId();
-            if (hwId) data.state.deviceId = hwId;
-          } catch {
-            // Keep backup deviceId
+  // 3. Server backup state if localStorage is empty and user has an authenticated session token
+  if (authToken) {
+    try {
+      const res = await fetch('/api/store/state', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { state?: PosAppState | null };
+        if (data.state && Array.isArray(data.state.products)) {
+          if (window.desktopAPI?.getDeviceId) {
+            try {
+              const hwId = await window.desktopAPI.getDeviceId();
+              if (hwId) data.state.deviceId = hwId;
+            } catch {
+              // Keep backup deviceId
+            }
           }
+          savePosStateLocal(data.state);
+          return data.state;
         }
-        savePosStateLocal(data.state);
-        return data.state;
       }
+    } catch {
+      // Offline mode — fall back to seed
     }
-  } catch {
-    // Offline mode — fall back to seed
   }
 
   let deviceId = generateBrowserDeviceId();
@@ -153,11 +163,15 @@ export function savePosStateLocal(
 
 let syncTimer: number | null = null;
 let pendingSyncState: PosAppState | null = null;
+let pendingAuthToken: string | null = null;
 
-function sendStateSync(state: PosAppState, keepalive = false): void {
+function sendStateSync(state: PosAppState, authToken: string, keepalive = false): void {
   fetch('/api/store/state', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${authToken}`,
+    },
     body: JSON.stringify({ state }),
     keepalive,
   }).catch(() => {
@@ -165,27 +179,32 @@ function sendStateSync(state: PosAppState, keepalive = false): void {
   });
 }
 
-export function scheduleServerSync(state: PosAppState): void {
-  if (isElectronDesktop()) return;
+export function scheduleServerSync(state: PosAppState, authToken?: string | null): void {
+  if (isElectronDesktop() || !authToken) return;
   pendingSyncState = state;
+  pendingAuthToken = authToken;
   if (syncTimer !== null) {
     window.clearTimeout(syncTimer);
   }
   syncTimer = window.setTimeout(() => {
     syncTimer = null;
     const snap = pendingSyncState;
+    const token = pendingAuthToken;
     pendingSyncState = null;
-    if (snap) sendStateSync(snap, false);
+    pendingAuthToken = null;
+    if (snap && token) sendStateSync(snap, token, false);
   }, 600);
 }
 
-export function flushServerSync(): void {
+export function flushServerSync(authToken?: string | null): void {
   if (isElectronDesktop()) return;
   if (syncTimer !== null) {
     window.clearTimeout(syncTimer);
     syncTimer = null;
   }
   const snap = pendingSyncState;
+  const token = authToken || pendingAuthToken;
   pendingSyncState = null;
-  if (snap) sendStateSync(snap, true);
+  pendingAuthToken = null;
+  if (snap && token) sendStateSync(snap, token, true);
 }

@@ -599,4 +599,32 @@ test('buildCustomerCloudPayload sorts payments newest-first before capping at 50
   assert.equal(payload.payments[0].id, 'newest-pay');
 });
 
+test('buildStoreCloudPayload preserves empty currency instead of defaulting to $', () => {
+  const payload = buildStoreCloudPayload('uid-1', {
+    products: [],
+    customers: [],
+    sales: [],
+    shifts: [],
+    auditLogs: [],
+    receiptSettings: {
+      template: '80mm',
+      shopName: 'متجر بدون عملة افتراضية',
+      logoMode: 'text',
+      logoText: 'م',
+      logoImageDataUrl: '',
+      phone: '',
+      address: '',
+      footerNote: '',
+      showQr: true,
+      taxNumber: '',
+      currency: '   ',
+    },
+    theme: 'dark',
+    deviceId: 'D1',
+    nextInvoiceNumber: 1,
+  });
+  assert.equal(payload.currency, '');
+});
+
+
 

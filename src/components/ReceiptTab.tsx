@@ -70,7 +70,7 @@ export const ReceiptTab: React.FC<ReceiptTabProps> = ({
     }
     try {
       await window.desktopAPI.openDrawer({ host: printer.networkHost, port: printer.networkPort });
-      onNotify('تم إرسال أمر فتح درج الكاش', 'success');
+      onNotify('تم إرسال أمر فتح درج الكاش للطابعة — يرجى التحقق من الدرج', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'تعذر فتح درج الكاش', 'error');
     }
@@ -372,7 +372,7 @@ export const ReceiptTab: React.FC<ReceiptTabProps> = ({
                         currency: e.target.value.slice(0, 12),
                       })
                     }
-                    placeholder="USD / $ / SYP / TRY"
+                    placeholder="مثال: ر.س / د.أ / ل.س / € / $"
                     className="pos-input w-full rounded-xl px-3 py-2 text-sm font-bold"
                   />
                 </div>

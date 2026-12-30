@@ -73,3 +73,8 @@ test('Refunds subcollection is immutable, owner-scoped, and binds saleId to refu
   assert.match(rulesText, /match \/refunds\/\{refundId\}[\s\S]*allow delete: if false;/);
 });
 
+test('Store currency allows unconfigured empty string without forcing USD or $', () => {
+  assert.match(rulesText, /data\.currency is string && data\.currency\.size\(\) <= 12/);
+  assert.doesNotMatch(rulesText, /data\.currency\.size\(\) >= 1/);
+});
+

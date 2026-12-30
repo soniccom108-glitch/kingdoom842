@@ -495,6 +495,10 @@ export function sanitizeRestoredState(
       skippedCount++;
       continue;
     }
+    const saleDecimals =
+      typeof r.primaryDecimals === 'number' && Number.isFinite(r.primaryDecimals)
+        ? r.primaryDecimals
+        : (fallback.receiptSettings.primaryDecimals ?? 2);
     sales.push({
       id,
       invoiceNumber: Math.max(1, Math.floor(safeFiniteNumber(r.invoiceNumber, 1))),
@@ -503,15 +507,15 @@ export function sanitizeRestoredState(
       customerId: typeof r.customerId === 'string' ? r.customerId : undefined,
       customerName: typeof r.customerName === 'string' ? r.customerName.slice(0, 120) : undefined,
       items,
-      subtotal: roundMoney(Math.max(0, safeFiniteNumber(r.subtotal, 0))),
-      discount: roundMoney(Math.max(0, safeFiniteNumber(r.discount, 0))),
-      total: roundMoney(Math.max(0, safeFiniteNumber(r.total, 0))),
-      totalCost: roundMoney(Math.max(0, safeFiniteNumber(r.totalCost, 0))),
-      netProfit: roundMoney(safeFiniteNumber(r.netProfit, 0)),
-      paidAmount: roundMoney(Math.max(0, safeFiniteNumber(r.paidAmount, 0))),
-      changeAmount: roundMoney(Math.max(0, safeFiniteNumber(r.changeAmount, 0))),
+      subtotal: roundMoney(Math.max(0, safeFiniteNumber(r.subtotal, 0)), saleDecimals),
+      discount: roundMoney(Math.max(0, safeFiniteNumber(r.discount, 0)), saleDecimals),
+      total: roundMoney(Math.max(0, safeFiniteNumber(r.total, 0)), saleDecimals),
+      totalCost: roundMoney(Math.max(0, safeFiniteNumber(r.totalCost, 0)), saleDecimals),
+      netProfit: roundMoney(safeFiniteNumber(r.netProfit, 0), saleDecimals),
+      paidAmount: roundMoney(Math.max(0, safeFiniteNumber(r.paidAmount, 0)), saleDecimals),
+      changeAmount: roundMoney(Math.max(0, safeFiniteNumber(r.changeAmount, 0)), saleDecimals),
       cashierRole: r.cashierRole === 'owner' ? 'owner' : 'cashier',
-      currency: typeof r.currency === 'string' ? r.currency.slice(0, 12) : undefined,
+      currency: typeof r.currency === 'string' ? r.currency.trim().slice(0, 12) : undefined,
       primaryDecimals: typeof r.primaryDecimals === 'number' && Number.isFinite(r.primaryDecimals) ? r.primaryDecimals : undefined,
       secondaryCurrency: typeof r.secondaryCurrency === 'string' ? r.secondaryCurrency.slice(0, 12) : undefined,
       secondaryDecimals: typeof r.secondaryDecimals === 'number' && Number.isFinite(r.secondaryDecimals) ? r.secondaryDecimals : undefined,
@@ -540,16 +544,17 @@ export function sanitizeRestoredState(
       skippedCount++;
       continue;
     }
+    const shiftDecimals = fallback.receiptSettings.primaryDecimals ?? 2;
     shifts.push({
       id,
       openedAt: typeof r.openedAt === 'string' ? r.openedAt : new Date().toISOString(),
       closedAt: typeof r.closedAt === 'string' ? r.closedAt : new Date().toISOString(),
-      openingCash: roundMoney(Math.max(0, safeFiniteNumber(r.openingCash, 0))),
-      cashSales: roundMoney(Math.max(0, safeFiniteNumber(r.cashSales, 0))),
-      creditSales: roundMoney(Math.max(0, safeFiniteNumber(r.creditSales, 0))),
-      expectedCash: roundMoney(Math.max(0, safeFiniteNumber(r.expectedCash, 0))),
-      actualCash: roundMoney(Math.max(0, safeFiniteNumber(r.actualCash, 0))),
-      variance: roundMoney(safeFiniteNumber(r.variance, 0)),
+      openingCash: roundMoney(Math.max(0, safeFiniteNumber(r.openingCash, 0)), shiftDecimals),
+      cashSales: roundMoney(Math.max(0, safeFiniteNumber(r.cashSales, 0)), shiftDecimals),
+      creditSales: roundMoney(Math.max(0, safeFiniteNumber(r.creditSales, 0)), shiftDecimals),
+      expectedCash: roundMoney(Math.max(0, safeFiniteNumber(r.expectedCash, 0)), shiftDecimals),
+      actualCash: roundMoney(Math.max(0, safeFiniteNumber(r.actualCash, 0)), shiftDecimals),
+      variance: roundMoney(safeFiniteNumber(r.variance, 0), shiftDecimals),
       note: String(r.note || '').slice(0, 300),
       closedBy: String(r.closedBy || 'مالك المحل').slice(0, 80),
       updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : undefined,
@@ -885,7 +890,7 @@ export function buildWhatsAppUrl(phone: string | undefined, message: string): st
   return digits ? `https://wa.me/${digits}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
 }
 
-export function formatCurrency(value: number, currency = '$', decimals = 2): string {
+export function formatCurrency(value: number, currency = '', decimals = 2): string {
   return formatMoney(value, currency, decimals);
 }
 

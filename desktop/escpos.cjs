@@ -508,13 +508,20 @@ function sendTcpPrintOnce({ host, port = 9100, buffer, timeoutMs = 4000 }) {
   return new Promise((resolve, reject) => {
     const socket = new net.Socket();
     let settled = false;
+    let bytesSent = false;
 
     const finish = (err) => {
       if (settled) return;
       settled = true;
       socket.destroy();
-      if (err) reject(err);
-      else resolve(true);
+      if (err) {
+        if (!bytesSent && err instanceof Error) {
+          err.beforeWrite = true;
+        }
+        reject(err);
+      } else {
+        resolve(true);
+      }
     };
 
     socket.setTimeout(timeoutMs);
@@ -522,6 +529,7 @@ function sendTcpPrintOnce({ host, port = 9100, buffer, timeoutMs = 4000 }) {
     socket.on('error', (err) => finish(new Error(`تعذر الاتصال بالطابعة: ${err.message}`)));
 
     socket.connect(port, host.trim(), () => {
+      bytesSent = true;
       socket.write(buffer, (err) => {
         if (err) return finish(err);
         socket.end(() => finish(null));
@@ -546,9 +554,12 @@ async function sendTcpPrint({ host, port = 9100, buffer, timeoutMs = 4000, retri
       return await sendTcpPrintOnce({ host, port: parsedPort, buffer, timeoutMs });
     } catch (err) {
       lastErr = err;
-      if (attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 300 * attempt));
+      // Only retry when the connection failed before transmitting receipt bytes (avoids duplicate prints)
+      const canRetry = Boolean(err && err.beforeWrite);
+      if (!canRetry || attempt >= maxAttempts) {
+        break;
       }
+      await new Promise((r) => setTimeout(r, 300 * attempt));
     }
   }
   throw lastErr;

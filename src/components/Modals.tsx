@@ -329,7 +329,9 @@ export const DebtPaymentModal: React.FC<DebtPaymentModalProps & { primaryDecimal
         </div>
 
         <div>
-          <label htmlFor="pay-amount" className="block text-xs font-bold mb-1">المبلغ المدفوع ({currency})</label>
+          <label htmlFor="pay-amount" className="block text-xs font-bold mb-1">
+            {currency.trim() ? `المبلغ المدفوع (${currency.trim()})` : 'المبلغ المدفوع'}
+          </label>
           <input
             id="pay-amount"
             type="number"

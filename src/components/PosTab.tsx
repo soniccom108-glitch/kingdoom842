@@ -99,8 +99,8 @@ export const PosTab: React.FC<PosTabProps> = ({
   }, [searchQuery, selectedCategory]);
 
   const totals = useMemo(
-    () => calculateCartTotals(cart, discount, paidAmount, paymentMode),
-    [cart, discount, paidAmount, paymentMode]
+    () => calculateCartTotals(cart, discount, paidAmount, paymentMode, primaryDecimals),
+    [cart, discount, paidAmount, paymentMode, primaryDecimals]
   );
 
   const selectedCustomer = customers.find((c) => c.id === selectedCustomerId);

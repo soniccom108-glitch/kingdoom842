@@ -85,7 +85,7 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
   const [profitLimit, setProfitLimit] = useState(50);
   const [recentSalesLimit, setRecentSalesLimit] = useState(20);
 
-  const kpis = useMemo(() => computeSalesKpis(sales), [sales]);
+  const kpis = useMemo(() => computeSalesKpis(sales, primaryDecimals), [sales, primaryDecimals]);
   const alerts = useMemo(() => getStockAlerts(products), [products]);
   const drawerCash = currentShiftCashSales ?? kpis.cashSales;
   const displayedProfitRows = useMemo(

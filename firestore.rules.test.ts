@@ -23,6 +23,7 @@ test('All collections from firebase-blueprint.json have explicit match blocks', 
     'match /customers/{customerId}',
     'match /sales/{saleId}',
     'match /shifts/{shiftId}',
+    'match /refunds/{refundId}',
   ]) {
     assert.ok(rulesText.includes(col), `Missing rule block for ${col}`);
   }
@@ -63,5 +64,12 @@ test('Optional dual-currency fields are allowlisted and bounded on Store and Sal
   assert.match(rulesText, /\(!\('secondaryTotal' in data\) \|\| isValidNumberRange\(data\.secondaryTotal, 0, 1000000000000\)\)/);
   assert.match(rulesText, /match \/sales\/\{saleId\}[\s\S]*allow update: if false;/);
   assert.match(rulesText, /match \/shifts\/\{shiftId\}[\s\S]*allow update: if false;/);
+});
+
+test('Refunds subcollection is immutable, owner-scoped, and binds saleId to refundId', () => {
+  assert.match(rulesText, /function isValidRefund\(data\)/);
+  assert.match(rulesText, /match \/refunds\/\{refundId\}[\s\S]*incoming\(\)\.saleId == refundId/);
+  assert.match(rulesText, /match \/refunds\/\{refundId\}[\s\S]*allow update: if false;/);
+  assert.match(rulesText, /match \/refunds\/\{refundId\}[\s\S]*allow delete: if false;/);
 });
 

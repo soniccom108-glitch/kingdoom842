@@ -116,6 +116,7 @@ export const UsersManagerCard: React.FC<UsersManagerCardProps> = ({
 
       {error && (
         <div
+          role="alert"
           className="rounded-xl p-2.5 text-xs font-bold border"
           style={{
             backgroundColor: 'var(--danger-soft)',
@@ -262,14 +263,22 @@ export const UsersManagerCard: React.FC<UsersManagerCardProps> = ({
                       <td className="py-2.5 px-3 text-center">
                         <button
                           type="button"
+                          disabled={busy}
                           onClick={async () => {
-                            const err = await onUpdateUser(u.id, {
-                              role: u.role === 'owner' ? 'cashier' : 'owner',
-                            });
-                            if (err) setError(err);
+                            if (busy) return;
+                            setBusy(true);
+                            setError('');
+                            try {
+                              const err = await onUpdateUser(u.id, {
+                                role: u.role === 'owner' ? 'cashier' : 'owner',
+                              });
+                              if (err) setError(err);
+                            } finally {
+                              setBusy(false);
+                            }
                           }}
                           title="انقر لتغيير الصلاحية"
-                          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-extrabold border cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-extrabold border cursor-pointer disabled:opacity-50"
                           style={
                             u.role === 'owner'
                               ? {
@@ -291,11 +300,19 @@ export const UsersManagerCard: React.FC<UsersManagerCardProps> = ({
                       <td className="py-2.5 px-3 text-center">
                         <button
                           type="button"
+                          disabled={busy}
                           onClick={async () => {
-                            const err = await onUpdateUser(u.id, { active: !u.active });
-                            if (err) setError(err);
+                            if (busy) return;
+                            setBusy(true);
+                            setError('');
+                            try {
+                              const err = await onUpdateUser(u.id, { active: !u.active });
+                              if (err) setError(err);
+                            } finally {
+                              setBusy(false);
+                            }
                           }}
-                          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-bold border cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-bold border cursor-pointer disabled:opacity-50"
                           style={
                             u.active
                               ? {
@@ -386,14 +403,22 @@ export const UsersManagerCard: React.FC<UsersManagerCardProps> = ({
                             </span>
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={async () => {
-                                const err = await onDeleteUser(u.id);
-                                if (err) setError(err);
-                                else setDeleteConfirmId(null);
+                                if (busy) return;
+                                setBusy(true);
+                                setError('');
+                                try {
+                                  const err = await onDeleteUser(u.id);
+                                  if (err) setError(err);
+                                  else setDeleteConfirmId(null);
+                                } finally {
+                                  setBusy(false);
+                                }
                               }}
-                              className="btn-danger-soft rounded-lg px-3 py-1.5 text-xs font-extrabold cursor-pointer"
+                              className="btn-danger-soft rounded-lg px-3 py-1.5 text-xs font-extrabold cursor-pointer disabled:opacity-50"
                             >
-                              نعم، حذف
+                              {busy ? 'جارٍ الحذف...' : 'نعم، حذف'}
                             </button>
                             <button
                               type="button"

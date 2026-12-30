@@ -429,3 +429,174 @@ test('buildStoreCloudPayload and buildSaleCloudPayload include optional dual-cur
   assert.equal(salePayload.secondaryTotal, 150000);
 });
 
+test('buildRefundCloudPayload creates immutable validated refund marker', async () => {
+  const { buildRefundCloudPayload } = await import('./cloudSync');
+  const payload = buildRefundCloudPayload('uid-1', {
+    id: 'sale/99',
+    invoiceNumber: 99,
+    createdAt: '2026-12-01T10:00:00Z',
+    paymentMode: 'cash',
+    items: [],
+    subtotal: 10,
+    discount: 0,
+    total: 10,
+    totalCost: 5,
+    netProfit: 5,
+    paidAmount: 10,
+    changeAmount: 0,
+    cashierRole: 'owner',
+    status: 'refunded',
+    refundedAt: '2026-12-01T11:00:00Z',
+    refundReason: 'إرجاع صنف تالف',
+  });
+  assert.equal(payload.ownerId, 'uid-1');
+  assert.equal(payload.saleId, 'sale_99');
+  assert.equal(payload.invoiceNumber, 99);
+  assert.equal(payload.reason, 'إرجاع صنف تالف');
+});
+
+test('mergeLocalAndCloudState preserves sticky refunds and keeps newest 50 customer payments', async () => {
+  const { mergeLocalAndCloudState } = await import('./cloudSync');
+  const oldestPayments = Array.from({ length: 40 }, (_, i) => ({
+    id: `old-${String(i).padStart(2, '0')}`,
+    amount: 1,
+    date: `2025-01-${String((i % 28) + 1).padStart(2, '0')}T00:00:00Z`,
+    note: 'قديم',
+  }));
+  const newestPayments = Array.from({ length: 20 }, (_, i) => ({
+    id: `new-${String(i).padStart(2, '0')}`,
+    amount: 5,
+    date: `2026-12-${String((i % 28) + 1).padStart(2, '0')}T12:00:00Z`,
+    note: 'جديد',
+  }));
+
+  const baseLocal: PosAppState = {
+    products: [],
+    customers: [
+      {
+        id: 'c-pay',
+        name: 'عميل سداد',
+        phone: '',
+        debt: 100,
+        creditLimit: 500,
+        payments: oldestPayments,
+        updatedAt: '2026-12-01T00:00:00Z',
+      },
+    ],
+    sales: [
+      {
+        id: 's-ref',
+        invoiceNumber: 10,
+        createdAt: '2026-12-10T10:00:00Z',
+        paymentMode: 'cash',
+        items: [{ productId: 'p1', name: 'x', qty: 1, price: 20, cost: 10, lineTotal: 20, lineProfit: 10 }],
+        subtotal: 20,
+        discount: 0,
+        total: 20,
+        totalCost: 10,
+        netProfit: 10,
+        paidAmount: 20,
+        changeAmount: 0,
+        cashierRole: 'owner',
+      },
+    ],
+    shifts: [],
+    auditLogs: [],
+    receiptSettings: {
+      template: '80mm',
+      shopName: 'متجر',
+      logoMode: 'text',
+      logoText: 'م',
+      logoImageDataUrl: '',
+      phone: '',
+      address: '',
+      footerNote: '',
+      showQr: true,
+      taxNumber: '',
+      currency: 'USD',
+    },
+    theme: 'dark',
+    deviceId: 'D1',
+    nextInvoiceNumber: 11,
+  };
+
+  const merged = mergeLocalAndCloudState(baseLocal, {
+    products: [],
+    customers: [
+      {
+        id: 'c-pay',
+        name: 'عميل سداد',
+        phone: '',
+        debt: 80,
+        creditLimit: 500,
+        payments: newestPayments,
+        updatedAt: '2026-12-20T00:00:00Z',
+      },
+    ],
+    sales: [
+      {
+        ...baseLocal.sales[0],
+      },
+    ],
+    refunds: [
+      {
+        saleId: 's-ref',
+        invoiceNumber: 10,
+        refundedAt: '2026-12-10T12:00:00Z',
+        reason: 'استرجاع سحابي',
+      },
+    ],
+    shifts: [],
+    nextInvoiceNumber: 11,
+    receiptMeta: {
+      shopName: 'متجر',
+      phone: '',
+      address: '',
+      footerNote: '',
+      taxNumber: '',
+      currency: 'USD',
+      template: '80mm',
+      showQr: true,
+    },
+  });
+
+  // Refund marker from cloud refunds subcollection is applied even though base sale doc is immutable
+  const refSale = merged.sales.find((s) => s.id === 's-ref');
+  assert.equal(refSale?.status, 'refunded');
+  assert.equal(refSale?.refundReason, 'استرجاع سحابي');
+
+  // Customer payments sorted newest-first and capped at 50 so newest entries are never dropped
+  const mergedPays = merged.customers[0].payments;
+  assert.equal(mergedPays.length, 50);
+  assert.equal(mergedPays[0].date.startsWith('2026-12-20'), true);
+  assert.equal(mergedPays.filter((p) => p.id.startsWith('new-')).length, 20);
+});
+
+test('buildCustomerCloudPayload sorts payments newest-first before capping at 50', () => {
+  const mixed = [
+    ...Array.from({ length: 50 }, (_, i) => ({
+      id: `old-${i}`,
+      amount: 1,
+      date: `2025-01-01T00:00:${String(i % 60).padStart(2, '0')}Z`,
+      note: 'قديم',
+    })),
+    {
+      id: 'newest-pay',
+      amount: 99,
+      date: '2026-12-30T10:00:00Z',
+      note: 'أحدث دفعة',
+    },
+  ];
+  const payload = buildCustomerCloudPayload('uid-1', {
+    id: 'c1',
+    name: 'عميل',
+    phone: '',
+    debt: 0,
+    creditLimit: 100,
+    payments: mixed,
+  });
+  assert.equal(payload.payments.length, 50);
+  assert.equal(payload.payments[0].id, 'newest-pay');
+});
+
+

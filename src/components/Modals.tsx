@@ -391,7 +391,8 @@ export const ShiftHandoverModal: React.FC<ShiftHandoverModalProps & { primaryDec
   const { expectedCash, variance } = calculateShiftReconciliation(
     safeOpen,
     cashSales,
-    safeActual
+    safeActual,
+    primaryDecimals
   );
 
   const handleSubmit = (e: React.FormEvent) => {

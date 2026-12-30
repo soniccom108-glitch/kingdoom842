@@ -195,6 +195,25 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidRefund(data) {
+      return data.keys().hasAll([
+          'ownerId', 'saleId', 'invoiceNumber', 'refundedAt',
+          'reason', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'saleId', 'invoiceNumber', 'refundedAt',
+          'reason', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.saleId)
+        && isValidNumberRange(data.invoiceNumber, 1, 100000000)
+        && data.refundedAt is string && data.refundedAt.size() >= 1 && data.refundedAt.size() <= 40
+        && data.reason is string && data.reason.size() <= 240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /stores/{storeId} {
       allow get: if isValidId(storeId)
         && isStoreOwnerPath(storeId)
@@ -338,6 +357,27 @@ service cloud.firestore {
           && isStoreOwnerPath(storeId)
           && existing().ownerId == request.auth.uid
           && parentStoreExists(storeId);
+      }
+
+      match /refunds/{refundId} {
+        allow get: if isValidId(storeId) && isValidId(refundId)
+          && isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isStoreOwnerPath(storeId)
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isValidId(storeId) && isValidId(refundId)
+          && isStoreOwnerPath(storeId)
+          && isValidRefund(incoming())
+          && incoming().saleId == refundId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentStoreExists(storeId);
+
+        allow update: if false;
+
+        allow delete: if false;
       }
     }
   }

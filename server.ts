@@ -324,7 +324,7 @@ function resolveSessionUser(token: string): { payload: SessionPayload; user: Saf
   if (payload.userId === 'legacy-owner') {
     if (!store.ownerPassword) return null;
     const currentTv = store.ownerTokenVersion ?? 1;
-    if (payload.tv !== undefined && payload.tv !== currentTv) return null;
+    if (payload.tv !== currentTv) return null;
     return {
       payload,
       isLegacyOwner: true,
@@ -344,7 +344,7 @@ function resolveSessionUser(token: string): { payload: SessionPayload; user: Saf
   const found = store.users.find((u) => u.id === payload.userId);
   if (!found || found.active === false) return null;
   const currentTv = found.tokenVersion ?? 1;
-  if (payload.tv !== undefined && payload.tv !== currentTv) return null;
+  if (payload.tv !== currentTv) return null;
   return {
     payload: { ...payload, role: found.role },
     user: sanitizeUser(found),

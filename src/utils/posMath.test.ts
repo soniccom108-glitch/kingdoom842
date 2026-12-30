@@ -561,4 +561,54 @@ test('BarcodeWedgeDetector normalizes Arabic-Indic digits, resets on Escape/Tab,
   assert.equal(detector.feed('Enter', 880), '1234');
 });
 
+test('financial helpers respect configurable 0-decimal and 3-decimal currencies', () => {
+  // 3-decimal currency (e.g., KWD / JOD / BHD)
+  const kwdCart: CartItem[] = [
+    { productId: 'k1', name: 'عطر', barcode: '1', price: 1.255, cost: 0.75, qty: 3, unit: 'حبة' },
+  ];
+  const kwdTotals = calculateCartTotals(kwdCart, 0.255, 5, 'cash', 3);
+  assert.equal(kwdTotals.subtotal, 3.765);
+  assert.equal(kwdTotals.total, 3.51);
+  assert.equal(kwdTotals.totalCost, 2.25);
+  assert.equal(kwdTotals.netProfit, 1.26);
+  assert.equal(kwdTotals.changeAmount, 1.49);
+
+  const kwdShift = calculateShiftReconciliation(10.125, 3.51, 13.63, 3);
+  assert.equal(kwdShift.expectedCash, 13.635);
+  assert.equal(kwdShift.variance, -0.005);
+
+  // 0-decimal currency (e.g., SYP / JPY)
+  const sypCart: CartItem[] = [
+    { productId: 'y1', name: 'خبز', barcode: '2', price: 1500, cost: 1000, qty: 3, unit: 'ربطة' },
+  ];
+  const sypTotals = calculateCartTotals(sypCart, 200.4, 5000, 'cash', 0);
+  assert.equal(sypTotals.subtotal, 4500);
+  assert.equal(sypTotals.discount, 200);
+  assert.equal(sypTotals.total, 4300);
+  assert.equal(sypTotals.changeAmount, 700);
+
+  const sypSales: SaleRecord[] = [
+    {
+      id: 'sy1',
+      invoiceNumber: 1,
+      createdAt: '2026-12-30T08:00:00Z',
+      paymentMode: 'cash',
+      items: [{ productId: 'y1', name: 'خبز', qty: 3, price: 1500, cost: 1000, lineTotal: 4500, lineProfit: 1500 }],
+      subtotal: 4500,
+      discount: 200,
+      total: 4300,
+      totalCost: 3000,
+      netProfit: 1300,
+      paidAmount: 5000,
+      changeAmount: 700,
+      cashierRole: 'cashier',
+    },
+  ];
+  const sypKpis = computeSalesKpis(sypSales, 0);
+  assert.equal(sypKpis.totalSales, 4300);
+  assert.equal(sypKpis.totalProfit, 1300);
+  assert.equal(computeShiftWindowSales(sypSales, [], 0).cashSales, 4300);
+});
+
+
 

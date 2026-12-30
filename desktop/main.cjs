@@ -253,7 +253,7 @@ function resolveSessionUser(req) {
   if (payload.userId === 'legacy-owner') {
     if (!store.ownerPassword) return null;
     const currentTv = store.ownerTokenVersion || 1;
-    if (payload.tv !== undefined && payload.tv !== currentTv) return null;
+    if (payload.tv !== currentTv) return null;
     return {
       isLegacyOwner: true,
       user: {
@@ -271,7 +271,7 @@ function resolveSessionUser(req) {
   const found = (store.users || []).find((u) => u.id === payload.userId);
   if (!found || found.active === false) return null;
   const currentTv = found.tokenVersion || 1;
-  if (payload.tv !== undefined && payload.tv !== currentTv) return null;
+  if (payload.tv !== currentTv) return null;
   return { isLegacyOwner: false, user: sanitizeUser(found) };
 }
 
@@ -849,24 +849,41 @@ async function handleApiRequest(req, res, parsedUrl) {
 }
 
 function serveStaticFile(req, res, pathname) {
-  const safeRelative = decodeURIComponent(pathname === '/' ? '/index.html' : pathname).replace(/^\/+/, '');
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(pathname === '/' ? '/index.html' : pathname);
+  } catch {
+    res.writeHead(400, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end('Bad Request');
+    return;
+  }
+  const safeRelative = decodedPath.replace(/^\/+/, '');
   const resolved = path.resolve(DIST_DIR, safeRelative);
 
   if (resolved.startsWith(DIST_DIR + path.sep) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
     const ext = path.extname(resolved).toLowerCase();
-    res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+      'X-Content-Type-Options': 'nosniff',
+    });
     fs.createReadStream(resolved).pipe(res);
     return;
   }
 
   const indexHtml = path.join(DIST_DIR, 'index.html');
   if (fs.existsSync(indexHtml)) {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+    });
     fs.createReadStream(indexHtml).pipe(res);
     return;
   }
 
-  res.writeHead(404);
+  res.writeHead(404, { 'X-Content-Type-Options': 'nosniff' });
   res.end('Not Found');
 }
 

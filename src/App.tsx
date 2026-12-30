@@ -303,8 +303,14 @@ export default function App() {
         if (!prev) return prev;
         return mergeLocalAndCloudState(prev, partial);
       });
+      if (partial.truncatedCollections && partial.truncatedCollections.length > 0) {
+        notify(
+          `تنبيه: وصل بعض البيانات للحد الأقصى للسحب (${partial.truncatedCollections.join('، ')}) — لن يتم حذف أي سجل`,
+          'info'
+        );
+      }
     },
-    []
+    [notify]
   );
 
   // Automatic reconnect synchronization when coming back online
@@ -641,7 +647,8 @@ export default function App() {
         });
       }
 
-      const totals = calculateCartTotals(validLines, discount, paidAmount, paymentMode);
+      const decimals = currentState.receiptSettings.primaryDecimals ?? 2;
+      const totals = calculateCartTotals(validLines, discount, paidAmount, paymentMode, decimals);
       if (!totals.isPaymentSufficient) {
         notify('المبلغ المدفوع أقل من إجمالي الفاتورة', 'error');
         return;
@@ -1343,15 +1350,22 @@ export default function App() {
 
   // Shift handover (strictly scoped to invoices since the latest closed shift)
   const shiftWindow = useMemo(
-    () => computeShiftWindowSales(state?.sales ?? [], state?.shifts ?? []),
-    [state?.sales, state?.shifts]
+    () =>
+      computeShiftWindowSales(
+        state?.sales ?? [],
+        state?.shifts ?? [],
+        state?.receiptSettings.primaryDecimals ?? 2
+      ),
+    [state?.sales, state?.shifts, state?.receiptSettings.primaryDecimals]
   );
 
   const handleCloseShift = (payload: { openingCash: number; actualCash: number; note: string }) => {
+    const decimals = state?.receiptSettings.primaryDecimals ?? 2;
     const { expectedCash, variance } = calculateShiftReconciliation(
       payload.openingCash,
       shiftWindow.cashSales,
-      payload.actualCash
+      payload.actualCash,
+      decimals
     );
     setState((prev) => {
       if (!prev) return prev;

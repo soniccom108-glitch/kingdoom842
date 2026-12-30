@@ -34,21 +34,22 @@ export function calculateCartTotals(
   cart: CartItem[],
   rawDiscount: number,
   rawPaidAmount: number,
-  paymentMode: 'cash' | 'credit'
+  paymentMode: 'cash' | 'credit',
+  decimals = 2
 ): CartTotals {
   const safeCart = cart.map((item) => ({
     qty: Math.max(0, Math.floor(safeFiniteNumber(item.qty, 0))),
     price: Math.max(0, safeFiniteNumber(item.price, 0)),
     cost: Math.max(0, safeFiniteNumber(item.cost, 0)),
   }));
-  const subtotal = roundMoney(safeCart.reduce((sum, item) => sum + item.price * item.qty, 0));
-  const totalCost = roundMoney(safeCart.reduce((sum, item) => sum + item.cost * item.qty, 0));
+  const subtotal = roundMoney(safeCart.reduce((sum, item) => sum + item.price * item.qty, 0), decimals);
+  const totalCost = roundMoney(safeCart.reduce((sum, item) => sum + item.cost * item.qty, 0), decimals);
   const discountInput = Math.max(0, safeFiniteNumber(rawDiscount, 0));
-  const discount = roundMoney(Math.min(discountInput, subtotal));
-  const total = roundMoney(Math.max(0, subtotal - discount));
-  const netProfit = roundMoney(total - totalCost);
-  const paid = roundMoney(Math.max(0, safeFiniteNumber(rawPaidAmount, 0)));
-  const changeAmount = paymentMode === 'cash' ? roundMoney(Math.max(0, paid - total)) : 0;
+  const discount = roundMoney(Math.min(discountInput, subtotal), decimals);
+  const total = roundMoney(Math.max(0, subtotal - discount), decimals);
+  const netProfit = roundMoney(total - totalCost, decimals);
+  const paid = roundMoney(Math.max(0, safeFiniteNumber(rawPaidAmount, 0)), decimals);
+  const changeAmount = paymentMode === 'cash' ? roundMoney(Math.max(0, paid - total), decimals) : 0;
   const itemCount = safeCart.reduce((sum, item) => sum + item.qty, 0);
   const isPaymentSufficient =
     itemCount > 0 && (paymentMode === 'credit' || paid >= total);
@@ -221,7 +222,7 @@ export interface ProfitByItemRow {
   marginPct: number;
 }
 
-export function computeSalesKpis(sales: SaleRecord[]): {
+export function computeSalesKpis(sales: SaleRecord[], decimals = 2): {
   totalSales: number;
   totalProfit: number;
   marginPct: number;
@@ -258,7 +259,7 @@ export function computeSalesKpis(sales: SaleRecord[]): {
 
     const discountShareBase = sale.subtotal > 0 ? sale.subtotal : sale.items.reduce((s, it) => s + it.lineTotal, 0);
     const saleDiscount = Math.max(0, Math.min(safeFiniteNumber(sale.discount, 0), discountShareBase));
-    let remainingDiscount = roundMoney(saleDiscount);
+    let remainingDiscount = roundMoney(saleDiscount, decimals);
 
     sale.items.forEach((item, idx) => {
       // Allocate invoice-level discount proportionally across line items so item profits sum to netProfit
@@ -267,26 +268,26 @@ export function computeSalesKpis(sales: SaleRecord[]): {
         if (idx === sale.items.length - 1) {
           allocatedDiscount = remainingDiscount;
         } else {
-          allocatedDiscount = roundMoney((item.lineTotal / discountShareBase) * saleDiscount);
-          remainingDiscount = roundMoney(remainingDiscount - allocatedDiscount);
+          allocatedDiscount = roundMoney((item.lineTotal / discountShareBase) * saleDiscount, decimals);
+          remainingDiscount = roundMoney(remainingDiscount - allocatedDiscount, decimals);
         }
       }
-      const adjustedRevenue = roundMoney(Math.max(0, item.lineTotal - allocatedDiscount));
-      const adjustedProfit = roundMoney(item.lineProfit - allocatedDiscount);
+      const adjustedRevenue = roundMoney(Math.max(0, item.lineTotal - allocatedDiscount), decimals);
+      const adjustedProfit = roundMoney(item.lineProfit - allocatedDiscount, decimals);
 
       const existing = itemMap.get(item.productId);
       if (existing) {
         existing.qtySold += item.qty;
-        existing.revenue = roundMoney(existing.revenue + adjustedRevenue);
-        existing.cost = roundMoney(existing.cost + item.cost * item.qty);
-        existing.profit = roundMoney(existing.profit + adjustedProfit);
+        existing.revenue = roundMoney(existing.revenue + adjustedRevenue, decimals);
+        existing.cost = roundMoney(existing.cost + item.cost * item.qty, decimals);
+        existing.profit = roundMoney(existing.profit + adjustedProfit, decimals);
       } else {
         itemMap.set(item.productId, {
           productId: item.productId,
           name: item.name,
           qtySold: item.qty,
           revenue: adjustedRevenue,
-          cost: roundMoney(item.cost * item.qty),
+          cost: roundMoney(item.cost * item.qty, decimals),
           profit: adjustedProfit,
           marginPct: 0,
         });
@@ -297,19 +298,19 @@ export function computeSalesKpis(sales: SaleRecord[]): {
   const profitByItem = Array.from(itemMap.values())
     .map((row) => ({
       ...row,
-      marginPct: row.revenue > 0 ? roundMoney((row.profit / row.revenue) * 100) : 0,
+      marginPct: row.revenue > 0 ? roundMoney((row.profit / row.revenue) * 100, 2) : 0,
     }))
     .sort((a, b) => b.profit - a.profit);
 
   return {
-    totalSales: roundMoney(totalSales),
-    totalProfit: roundMoney(totalProfit),
-    marginPct: totalSales > 0 ? roundMoney((totalProfit / totalSales) * 100) : 0,
-    cashSales: roundMoney(cashSales),
-    creditSales: roundMoney(creditSales),
+    totalSales: roundMoney(totalSales, decimals),
+    totalProfit: roundMoney(totalProfit, decimals),
+    marginPct: totalSales > 0 ? roundMoney((totalProfit / totalSales) * 100, 2) : 0,
+    cashSales: roundMoney(cashSales, decimals),
+    creditSales: roundMoney(creditSales, decimals),
     invoiceCount,
     refundedCount,
-    refundedTotal: roundMoney(refundedTotal),
+    refundedTotal: roundMoney(refundedTotal, decimals),
     profitByItem,
   };
 }
@@ -320,7 +321,8 @@ export function computeSalesKpis(sales: SaleRecord[]): {
  */
 export function computeShiftWindowSales(
   sales: SaleRecord[],
-  shifts: ShiftRecord[]
+  shifts: ShiftRecord[],
+  decimals = 2
 ): {
   openedAt: string | null;
   cashSales: number;
@@ -363,8 +365,8 @@ export function computeShiftWindowSales(
 
   return {
     openedAt: latestClosedIso || earliestSaleIso,
-    cashSales: roundMoney(cashSales),
-    creditSales: roundMoney(creditSales),
+    cashSales: roundMoney(cashSales, decimals),
+    creditSales: roundMoney(creditSales, decimals),
     invoiceCount,
   };
 }
@@ -372,13 +374,14 @@ export function computeShiftWindowSales(
 export function calculateShiftReconciliation(
   openingCash: number,
   cashSales: number,
-  actualCash: number
+  actualCash: number,
+  decimals = 2
 ): { expectedCash: number; variance: number } {
   const safeOpen = Math.max(0, safeFiniteNumber(openingCash, 0));
   const safeSales = Math.max(0, safeFiniteNumber(cashSales, 0));
   const safeActual = Math.max(0, safeFiniteNumber(actualCash, 0));
-  const expectedCash = roundMoney(safeOpen + safeSales);
-  const variance = roundMoney(safeActual - expectedCash);
+  const expectedCash = roundMoney(safeOpen + safeSales, decimals);
+  const variance = roundMoney(safeActual - expectedCash, decimals);
   return { expectedCash, variance };
 }
 

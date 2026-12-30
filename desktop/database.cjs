@@ -338,7 +338,7 @@ class PosSqliteDatabase {
     const verified = this.tryOpenDbFile(source);
     // Backup current database before overwriting
     try {
-      this.createBackup('pre-restore');
+      this.createBackup('pre-restore', { skipIfEmpty: true });
     } catch {
       // ignore if current DB is empty
     }

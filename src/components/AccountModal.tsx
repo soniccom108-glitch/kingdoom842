@@ -338,6 +338,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
 
           {error && (
             <div
+              role="alert"
               className="rounded-xl p-2.5 text-xs font-bold border"
               style={{
                 backgroundColor: 'var(--danger-soft)',

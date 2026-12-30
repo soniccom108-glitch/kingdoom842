@@ -51,11 +51,21 @@ export interface CloudReceiptMeta {
   showQr: boolean;
 }
 
+export interface CloudRefundRecord {
+  saleId: string;
+  invoiceNumber: number;
+  refundedAt: string;
+  reason: string;
+  updatedAt?: string;
+}
+
 export interface CloudPartialState {
   products: Product[];
   customers: Customer[];
   sales: SaleRecord[];
   shifts: ShiftRecord[];
+  refunds?: CloudRefundRecord[];
+  truncatedCollections?: string[];
   nextInvoiceNumber: number;
   receiptMeta: CloudReceiptMeta;
   updatedAt?: string;
@@ -81,6 +91,7 @@ interface StoreSyncSnapshot {
   customers: Map<string, SnapshotEntry>;
   sales: Map<string, SnapshotEntry>;
   shifts: Map<string, SnapshotEntry>;
+  refunds: Map<string, SnapshotEntry>;
 }
 
 let activeSnapshot: StoreSyncSnapshot | null = null;
@@ -241,14 +252,26 @@ export function buildProductCloudPayload(ownerId: string, p: Product) {
   };
 }
 
+function sortPaymentsNewestFirst(
+  payments: Customer['payments']
+): Customer['payments'] {
+  return [...payments].sort((a, b) => {
+    const diff = parseIsoMs(b.date) - parseIsoMs(a.date);
+    if (diff !== 0) return diff;
+    return String(b.id || '').localeCompare(String(a.id || ''));
+  });
+}
+
 export function buildCustomerCloudPayload(ownerId: string, c: Customer) {
   const payments = Array.isArray(c.payments)
-    ? c.payments.slice(0, 50).map((pay) => ({
-        id: clampStr(pay.id, 64),
-        amount: clampNum(pay.amount, 0, 10000000, 0),
-        date: clampStr(pay.date, 40),
-        note: clampStr(pay.note, 160),
-      }))
+    ? sortPaymentsNewestFirst(c.payments)
+        .slice(0, 50)
+        .map((pay) => ({
+          id: clampStr(pay.id, 64),
+          amount: clampNum(pay.amount, 0, 10000000, 0),
+          date: clampStr(pay.date, 40),
+          note: clampStr(pay.note, 160),
+        }))
     : [];
   return {
     ownerId: toSafeDocId(ownerId),
@@ -365,6 +388,19 @@ export function buildShiftCloudPayload(ownerId: string, sh: ShiftRecord) {
   };
 }
 
+export function buildRefundCloudPayload(ownerId: string, sale: SaleRecord) {
+  const safeSaleId = toSafeDocId(sale.id);
+  return {
+    ownerId: toSafeDocId(ownerId),
+    saleId: safeSaleId,
+    invoiceNumber: Math.max(1, Math.floor(clampNum(sale.invoiceNumber, 1, 100000000, 1))),
+    refundedAt:
+      clampStr(sale.refundedAt, 40, sale.updatedAt || new Date().toISOString()) ||
+      new Date().toISOString(),
+    reason: clampStr(sale.refundReason, 240, ''),
+  };
+}
+
 /**
  * Pure, conflict-safe merge between local POS state and pulled cloud state.
  * - Never deletes records simply because they are missing from one side.
@@ -428,21 +464,62 @@ export function mergeLocalAndCloudState(
       }
       customerMap.set(safeId, {
         ...winner,
-        payments: Array.from(paymentMap.values()).slice(0, 50),
+        payments: sortPaymentsNewestFirst(Array.from(paymentMap.values())).slice(0, 50),
       });
     }
   }
 
-  // Sales: immutable union deduplicated by doc ID and exact duplicate signature
+  // Sales: immutable union deduplicated by doc ID and exact duplicate signature.
+  // Refunded status is sticky (never reverted by an older un-refunded copy).
+  const refundMap = new Map<string, CloudRefundRecord>();
+  for (const r of cloud.refunds || []) {
+    if (!r || !r.saleId) continue;
+    refundMap.set(toSafeDocId(r.saleId), r);
+  }
   const saleMap = new Map<string, SaleRecord>();
-  const saleSignatures = new Set<string>();
+  const saleIdBySignature = new Map<string, string>();
+  const applyRefundIfNeeded = (base: SaleRecord, candidate?: SaleRecord): SaleRecord => {
+    if (base.status === 'refunded') return base;
+    if (candidate?.status === 'refunded') {
+      return {
+        ...base,
+        status: 'refunded',
+        refundedAt: candidate.refundedAt || base.refundedAt,
+        refundReason: candidate.refundReason ?? base.refundReason,
+        updatedAt: candidate.updatedAt || base.updatedAt,
+      };
+    }
+    const cloudRef = refundMap.get(toSafeDocId(base.id));
+    if (cloudRef) {
+      return {
+        ...base,
+        status: 'refunded',
+        refundedAt: cloudRef.refundedAt || base.refundedAt,
+        refundReason: cloudRef.reason || base.refundReason,
+        updatedAt: cloudRef.updatedAt || base.updatedAt,
+      };
+    }
+    return base;
+  };
   const addSale = (s: SaleRecord) => {
     const safeId = toSafeDocId(s.id);
-    if (delSales.has(safeId) || saleMap.has(safeId)) return;
+    if (delSales.has(safeId)) return;
+    const existingById = saleMap.get(safeId);
+    if (existingById) {
+      saleMap.set(safeId, applyRefundIfNeeded(existingById, s));
+      return;
+    }
     const sig = `${s.invoiceNumber}|${s.createdAt}|${s.total}`;
-    if (saleSignatures.has(sig)) return;
-    saleSignatures.add(sig);
-    saleMap.set(safeId, s);
+    const existingSigId = saleIdBySignature.get(sig);
+    if (existingSigId) {
+      const prev = saleMap.get(existingSigId);
+      if (prev) {
+        saleMap.set(existingSigId, applyRefundIfNeeded(prev, s));
+      }
+      return;
+    }
+    saleIdBySignature.set(sig, safeId);
+    saleMap.set(safeId, applyRefundIfNeeded(s));
   };
   cloud.sales.forEach(addSale);
   local.sales.forEach(addSale);
@@ -516,15 +593,17 @@ function emptySnapshot(uid: string): StoreSyncSnapshot {
     customers: new Map(),
     sales: new Map(),
     shifts: new Map(),
+    refunds: new Map(),
   };
 }
 
 async function fetchAllPaginated(
   safeUid: string,
-  subcollection: 'products' | 'customers' | 'sales' | 'shifts'
-): Promise<QueryDocumentSnapshot[]> {
+  subcollection: 'products' | 'customers' | 'sales' | 'shifts' | 'refunds'
+): Promise<{ docs: QueryDocumentSnapshot[]; complete: boolean }> {
   const allDocs: QueryDocumentSnapshot[] = [];
   let cursor: QueryDocumentSnapshot | null = null;
+  let complete = false;
 
   for (let page = 0; page < MAX_PAGES; page++) {
     const constraints: QueryConstraint[] = cursor
@@ -538,14 +617,20 @@ async function fetchAllPaginated(
 
     const q = query(collection(db, 'stores', safeUid, subcollection), ...constraints);
     const snap: QuerySnapshot = await retryWithBackoff(() => getDocs(q));
-    if (snap.empty) break;
+    if (snap.empty) {
+      complete = true;
+      break;
+    }
 
     allDocs.push(...snap.docs);
-    if (snap.docs.length < PAGE_SIZE) break;
+    if (snap.docs.length < PAGE_SIZE) {
+      complete = true;
+      break;
+    }
     cursor = snap.docs[snap.docs.length - 1];
   }
 
-  return allDocs;
+  return { docs: allDocs, complete };
 }
 
 export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> {
@@ -598,9 +683,11 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
     nextInvoiceNumber,
   });
 
+  const truncatedCollections: string[] = [];
   const products: Product[] = [];
   try {
-    const docs = await fetchAllPaginated(safeUid, 'products');
+    const { docs, complete } = await fetchAllPaginated(safeUid, 'products');
+    if (!complete) truncatedCollections.push('products');
     docs.forEach((d) => {
       const data = d.data();
       const updatedAt = timestampToIso(data.updatedAt);
@@ -630,7 +717,8 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
 
   const customers: Customer[] = [];
   try {
-    const docs = await fetchAllPaginated(safeUid, 'customers');
+    const { docs, complete } = await fetchAllPaginated(safeUid, 'customers');
+    if (!complete) truncatedCollections.push('customers');
     docs.forEach((d) => {
       const data = d.data();
       const updatedAt = timestampToIso(data.updatedAt);
@@ -664,7 +752,8 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
 
   const sales: SaleRecord[] = [];
   try {
-    const docs = await fetchAllPaginated(safeUid, 'sales');
+    const { docs, complete } = await fetchAllPaginated(safeUid, 'sales');
+    if (!complete) truncatedCollections.push('sales');
     docs.forEach((d) => {
       const data = d.data();
       const updatedAt = timestampToIso(data.updatedAt);
@@ -719,7 +808,8 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
 
   const shifts: ShiftRecord[] = [];
   try {
-    const docs = await fetchAllPaginated(safeUid, 'shifts');
+    const { docs, complete } = await fetchAllPaginated(safeUid, 'shifts');
+    if (!complete) truncatedCollections.push('shifts');
     docs.forEach((d) => {
       const data = d.data();
       const updatedAt = timestampToIso(data.updatedAt);
@@ -749,14 +839,64 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
     handleFirestoreError(error, OperationType.LIST, `${storePath}/shifts`);
   }
 
+  const refunds: CloudRefundRecord[] = [];
+  try {
+    const { docs, complete } = await fetchAllPaginated(safeUid, 'refunds');
+    if (!complete) truncatedCollections.push('refunds');
+    docs.forEach((d) => {
+      const data = d.data();
+      const updatedAt = timestampToIso(data.updatedAt);
+      const rec: CloudRefundRecord = {
+        saleId: String(data.saleId || d.id),
+        invoiceNumber: Number(data.invoiceNumber) || 1,
+        refundedAt: String(data.refundedAt || updatedAt || new Date().toISOString()),
+        reason: String(data.reason || ''),
+        updatedAt,
+      };
+      refunds.push(rec);
+      snap.refunds.set(d.id, {
+        json: JSON.stringify({
+          ownerId: safeUid,
+          saleId: toSafeDocId(rec.saleId),
+          invoiceNumber: Math.max(1, Math.floor(rec.invoiceNumber)),
+          refundedAt: rec.refundedAt,
+          reason: rec.reason,
+        }),
+        createdAt: data.createdAt instanceof Timestamp ? data.createdAt : null,
+        updatedAtMs: parseIsoMs(updatedAt),
+      });
+    });
+  } catch (error) {
+    // Do not fail whole pull if legacy rules without /refunds haven't been deployed yet
+    const code = String((error as { code?: unknown })?.code || '').toLowerCase();
+    if (!code.includes('permission-denied')) {
+      handleFirestoreError(error, OperationType.LIST, `${storePath}/refunds`);
+    }
+  }
+
+  // Apply cloud refund markers to pulled sales immediately
+  const pulledRefundBySaleId = new Map(refunds.map((r) => [toSafeDocId(r.saleId), r]));
+  const salesWithRefunds = sales.map((s) => {
+    const ref = pulledRefundBySaleId.get(toSafeDocId(s.id));
+    if (!ref) return s;
+    return {
+      ...s,
+      status: 'refunded' as const,
+      refundedAt: ref.refundedAt,
+      refundReason: ref.reason || s.refundReason,
+    };
+  });
+
   activeSnapshot = snap;
   return {
     exists: true,
     partialState: {
       products,
       customers,
-      sales,
+      sales: salesWithRefunds,
       shifts,
+      refunds,
+      ...(truncatedCollections.length > 0 ? { truncatedCollections } : {}),
       nextInvoiceNumber,
       receiptMeta,
       updatedAt: storeUpdatedIso,
@@ -765,7 +905,7 @@ export async function pullStoreFromCloud(uid: string): Promise<CloudPullResult> 
 }
 
 interface PendingOp {
-  collection: 'products' | 'customers' | 'sales' | 'shifts';
+  collection: 'products' | 'customers' | 'sales' | 'shifts' | 'refunds';
   docId: string;
   type: 'set' | 'update' | 'delete';
   refPath: string[];
@@ -813,7 +953,7 @@ async function commitOpsInChunksWithSnapshot(
       // Update snapshot ONLY for chunks that actually committed
       for (const op of chunk) {
         applyOpToSnapshot(snap, op);
-        if (op.type === 'delete') {
+        if (op.type === 'delete' && op.collection !== 'refunds') {
           if (!deletedConfirmed[op.collection]) deletedConfirmed[op.collection] = [];
           deletedConfirmed[op.collection]!.push(op.docId);
         }
@@ -888,7 +1028,7 @@ export async function pushStoreToCloud(
     const id = toSafeDocId(p.id);
     const payload = buildProductCloudPayload(safeUid, p);
     const json = JSON.stringify(payload);
-    const localMs = parseIsoMs(p.updatedAt) || Date.now();
+    const localMs = parseIsoMs(p.updatedAt);
     const prev = snap.products.get(id);
     if (!prev) {
       ops.push({
@@ -937,7 +1077,7 @@ export async function pushStoreToCloud(
     const id = toSafeDocId(c.id);
     const payload = buildCustomerCloudPayload(safeUid, c);
     const json = JSON.stringify(payload);
-    const localMs = parseIsoMs(c.updatedAt) || Date.now();
+    const localMs = parseIsoMs(c.updatedAt);
     const prev = snap.customers.get(id);
     if (!prev) {
       ops.push({
@@ -1001,6 +1141,22 @@ export async function pushStoreToCloud(
         },
         snapshotJson: json,
         updatedAtMs: parseIsoMs(s.createdAt) || Date.now(),
+      });
+    }
+    if (s.status === 'refunded' && !snap.refunds.has(id)) {
+      const refundPayload = buildRefundCloudPayload(safeUid, s);
+      ops.push({
+        collection: 'refunds',
+        docId: id,
+        type: 'set',
+        refPath: ['stores', safeUid, 'refunds', id],
+        data: {
+          ...refundPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        snapshotJson: JSON.stringify(refundPayload),
+        updatedAtMs: parseIsoMs(refundPayload.refundedAt) || Date.now(),
       });
     }
   }

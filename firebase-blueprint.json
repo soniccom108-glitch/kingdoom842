@@ -405,6 +405,54 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "Refund": {
+      "title": "Refund",
+      "description": "Immutable compensating refund marker for a completed sale invoice.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "saleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "invoiceNumber": {
+          "type": "number"
+        },
+        "refundedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "saleId",
+        "invoiceNumber",
+        "refundedAt",
+        "reason",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -427,6 +475,10 @@
     "/stores/{storeId}/shifts/{shiftId}": {
       "schema": { "$ref": "Shift" },
       "description": "Closed shift cash reconciliation records."
+    },
+    "/stores/{storeId}/refunds/{refundId}": {
+      "schema": { "$ref": "Refund" },
+      "description": "Immutable compensating refund records linked to sale invoices."
     }
   }
 }

@@ -392,7 +392,7 @@ export function createSeedState(deviceId = generateBrowserDeviceId()): PosAppSta
       footerNote: 'شكراً لتسوقكم معنا • البضاعة المباعة ترد أو تستبدل خلال 3 أيام مع الفاتورة',
       showQr: true,
       taxNumber: '310456789000003',
-      currency: '$',
+      currency: '',
       primaryDecimals: 2,
       secondaryCurrency: '',
       secondaryDecimals: 0,

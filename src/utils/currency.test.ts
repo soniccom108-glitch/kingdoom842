@@ -23,7 +23,7 @@ const baseSettings: ReceiptSettings = {
   footerNote: 'شكراً لكم',
   showQr: true,
   taxNumber: '123',
-  currency: 'USD',
+  currency: 'EUR',
   primaryDecimals: 2,
   secondaryCurrency: 'SYP',
   secondaryDecimals: 0,
@@ -74,7 +74,7 @@ test('buildSaleCurrencySnapshot captures configured primary and secondary values
     { subtotal: 100, discount: 10, total: 90, paidAmount: 100, changeAmount: 10 },
     baseSettings
   );
-  assert.equal(snap.currency, 'USD');
+  assert.equal(snap.currency, 'EUR');
   assert.equal(snap.primaryDecimals, 2);
   assert.equal(snap.secondaryCurrency, 'SYP');
   assert.equal(snap.secondaryDecimals, 0);
@@ -122,4 +122,17 @@ test('getSaleCurrencyDisplay preserves historical invoice rate and values after 
   assert.equal(display.secondaryCurrency, 'SYP');
   assert.equal(display.exchangeRate, 14000);
   assert.equal(display.secondaryTotal, 140000);
+});
+
+
+test('currency helpers never assume USD when no primary currency is configured', () => {
+  const unconfigured = { ...baseSettings, currency: '' };
+  const snapshot = buildSaleCurrencySnapshot(
+    { subtotal: 25, discount: 0, total: 25, paidAmount: 25, changeAmount: 0 },
+    unconfigured
+  );
+  assert.equal(snapshot.currency, '');
+
+  const display = getSaleCurrencyDisplay(null, { currency: '', primaryDecimals: 2 });
+  assert.equal(display.currency, '');
 });

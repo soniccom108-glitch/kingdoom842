@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - master
+      - improvements/quality-security
   workflow_dispatch:
 
 jobs:

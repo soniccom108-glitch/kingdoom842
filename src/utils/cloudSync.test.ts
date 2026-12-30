@@ -34,7 +34,7 @@ test('buildStoreCloudPayload omits base64 logoImageDataUrl and clamps string siz
       footerNote: 'شكراً لزيارتكم',
       showQr: true,
       taxNumber: '12345',
-      currency: '$',
+      currency: '',
     },
     theme: 'dark',
     deviceId: 'DEV-1',
@@ -45,6 +45,7 @@ test('buildStoreCloudPayload omits base64 logoImageDataUrl and clamps string siz
   assert.equal(payload.shopName.length, 80);
   assert.equal('logoImageDataUrl' in payload, false);
   assert.equal(payload.template, '80mm');
+  assert.equal(payload.currency, '');
   assert.equal(payload.nextInvoiceNumber, 12);
 });
 
@@ -600,3 +601,32 @@ test('buildCustomerCloudPayload sorts payments newest-first before capping at 50
 });
 
 
+
+
+test('buildStoreCloudPayload preserves an explicitly empty currency instead of defaulting to dollars', () => {
+  const state = {
+    products: [],
+    customers: [],
+    sales: [],
+    shifts: [],
+    auditLogs: [],
+    receiptSettings: {
+      template: '80mm',
+      shopName: 'المتجر',
+      logoMode: 'text',
+      logoText: 'م',
+      logoImageDataUrl: '',
+      phone: '',
+      address: '',
+      footerNote: '',
+      showQr: true,
+      taxNumber: '',
+      currency: '',
+    },
+    theme: 'dark',
+    deviceId: 'D1',
+    nextInvoiceNumber: 1,
+  } as PosAppState;
+
+  assert.equal(buildStoreCloudPayload('uid-1', state).currency, '');
+});

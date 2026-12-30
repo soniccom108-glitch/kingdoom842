@@ -54,3 +54,14 @@ test('Arrays are bounded with size limits and first-element type checks', () => 
   assert.match(rulesText, /data\.items\.size\(\) <= 200/);
   assert.match(rulesText, /data\.items\[0\] is map/);
 });
+
+test('Optional dual-currency fields are allowlisted and bounded on Store and Sale', () => {
+  assert.match(rulesText, /\(!\('primaryDecimals' in data\) \|\| isValidNumberRange\(data\.primaryDecimals, 0, 4\)\)/);
+  assert.match(rulesText, /\(!\('secondaryCurrency' in data\) \|\| \(data\.secondaryCurrency is string && data\.secondaryCurrency\.size\(\) <= 12\)\)/);
+  assert.match(rulesText, /\(!\('exchangeRate' in data\) \|\| isValidNumberRange\(data\.exchangeRate, 0\.000001, 1000000000\)\)/);
+  assert.match(rulesText, /\(!\('showDualCurrency' in data\) \|\| data\.showDualCurrency is bool\)/);
+  assert.match(rulesText, /\(!\('secondaryTotal' in data\) \|\| isValidNumberRange\(data\.secondaryTotal, 0, 1000000000000\)\)/);
+  assert.match(rulesText, /match \/sales\/\{saleId\}[\s\S]*allow update: if false;/);
+  assert.match(rulesText, /match \/shifts\/\{shiftId\}[\s\S]*allow update: if false;/);
+});
+

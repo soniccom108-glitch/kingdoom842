@@ -54,6 +54,7 @@ interface StoredUser {
   active: boolean;
   createdAt: string;
   lastLoginAt: string | null;
+  tokenVersion?: number;
 }
 
 interface SafeUser {
@@ -125,9 +126,21 @@ interface StoredSignedLicense {
 
 interface AuthStore {
   ownerPassword: PasswordRecord | null;
+  ownerTokenVersion?: number;
   users: StoredUser[];
   signedLicenses: Record<string, StoredSignedLicense>;
   updatedAt: string;
+}
+
+// In-process async mutex to prevent concurrent registration/auth read-modify-write races
+let authLockChain: Promise<unknown> = Promise.resolve();
+function withAuthLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  const next = authLockChain.then(fn, fn);
+  authLockChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
 }
 
 interface PublicBuildConfig {
@@ -197,7 +210,8 @@ function ensureDataDir(): void {
 function writeJsonAtomic(filePath: string, data: unknown): void {
   ensureDataDir();
   const safePath = ensureSafePath(filePath);
-  const tmpPath = ensureSafePath(`${safePath}.${process.pid}.${Date.now()}.tmp`);
+  const nonce = crypto.randomBytes(4).toString('hex');
+  const tmpPath = ensureSafePath(`${safePath}.${process.pid}.${Date.now()}.${nonce}.tmp`);
   fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
   fs.renameSync(tmpPath, safePath);
 }
@@ -228,6 +242,7 @@ function loadAuthStore(): AuthStore {
   const parsed = readJsonSafe<Partial<AuthStore>>(AUTH_FILE, defaultAuthStore());
   return {
     ownerPassword: parsed.ownerPassword ?? null,
+    ownerTokenVersion: typeof parsed.ownerTokenVersion === 'number' ? parsed.ownerTokenVersion : 1,
     users: Array.isArray(parsed.users) ? parsed.users : [],
     signedLicenses:
       parsed.signedLicenses && typeof parsed.signedLicenses === 'object'
@@ -247,6 +262,7 @@ interface SessionPayload {
   userId: string;
   sub: string;
   exp: number;
+  tv?: number;
 }
 
 interface AuthedRequest extends Request {
@@ -257,12 +273,19 @@ interface AuthedRequest extends Request {
   };
 }
 
-function signToken(role: 'owner' | 'cashier', userId: string, sub: string, ttlSeconds = 60 * 60 * 12): string {
+function signToken(
+  role: 'owner' | 'cashier',
+  userId: string,
+  sub: string,
+  ttlSeconds = 60 * 60 * 12,
+  tokenVersion = 1
+): string {
   const payload: SessionPayload = {
     role,
     userId,
     sub,
     exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+    tv: tokenVersion,
   };
   const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
@@ -300,6 +323,8 @@ function resolveSessionUser(token: string): { payload: SessionPayload; user: Saf
 
   if (payload.userId === 'legacy-owner') {
     if (!store.ownerPassword) return null;
+    const currentTv = store.ownerTokenVersion ?? 1;
+    if (payload.tv !== undefined && payload.tv !== currentTv) return null;
     return {
       payload,
       isLegacyOwner: true,
@@ -318,6 +343,8 @@ function resolveSessionUser(token: string): { payload: SessionPayload; user: Saf
 
   const found = store.users.find((u) => u.id === payload.userId);
   if (!found || found.active === false) return null;
+  const currentTv = found.tokenVersion ?? 1;
+  if (payload.tv !== undefined && payload.tv !== currentTv) return null;
   return {
     payload: { ...payload, role: found.role },
     user: sanitizeUser(found),
@@ -392,49 +419,52 @@ async function createApp(): Promise<void> {
   });
 
   // ---------- MULTI-USER REGISTER / LOGIN / PROFILE ----------
-  app.post('/api/auth/register', (req, res) => {
-    const store = loadAuthStore();
-    const profile = validateProfileFields(
-      {
-        displayName: req.body?.displayName,
-        email: req.body?.email,
-        username: req.body?.username,
-      },
-      store.users
-    );
-    if (!profile.ok) {
-      res.status(400).json({ error: profile.error });
-      return;
-    }
+  app.post('/api/auth/register', async (req, res) => {
+    await withAuthLock(() => {
+      const store = loadAuthStore();
+      const profile = validateProfileFields(
+        {
+          displayName: req.body?.displayName,
+          email: req.body?.email,
+          username: req.body?.username,
+        },
+        store.users
+      );
+      if (!profile.ok) {
+        res.status(400).json({ error: profile.error });
+        return;
+      }
 
-    const pw = validatePasswordPair(req.body?.password, req.body?.confirmPassword, 4);
-    if (!pw.ok) {
-      res.status(400).json({ error: pw.error });
-      return;
-    }
+      const pw = validatePasswordPair(req.body?.password, req.body?.confirmPassword, 4);
+      if (!pw.ok) {
+        res.status(400).json({ error: pw.error });
+        return;
+      }
 
-    const hasExistingOwner = countActiveOwners(store.users) > 0 || Boolean(store.ownerPassword);
-    const assignedRole: 'owner' | 'cashier' = hasExistingOwner ? 'cashier' : 'owner';
-    const nowIso = new Date().toISOString();
+      const hasExistingOwner = countActiveOwners(store.users) > 0 || Boolean(store.ownerPassword);
+      const assignedRole: 'owner' | 'cashier' = hasExistingOwner ? 'cashier' : 'owner';
+      const nowIso = new Date().toISOString();
 
-    const newUser: StoredUser = {
-      id: `usr_${crypto.randomBytes(6).toString('hex')}`,
-      displayName: profile.displayName,
-      username: profile.username,
-      email: profile.email,
-      password: hashPassword(pw.password),
-      role: assignedRole,
-      active: true,
-      createdAt: nowIso,
-      lastLoginAt: nowIso,
-    };
+      const newUser: StoredUser = {
+        id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+        displayName: profile.displayName,
+        username: profile.username,
+        email: profile.email,
+        password: hashPassword(pw.password),
+        role: assignedRole,
+        active: true,
+        createdAt: nowIso,
+        lastLoginAt: nowIso,
+        tokenVersion: 1,
+      };
 
-    store.users.push(newUser);
-    saveAuthStore(store);
+      store.users.push(newUser);
+      saveAuthStore(store);
 
-    const safe = sanitizeUser(newUser);
-    const token = signToken(safe.role, safe.id, safe.username || safe.email);
-    res.status(201).json({ token, user: safe });
+      const safe = sanitizeUser(newUser);
+      const token = signToken(safe.role, safe.id, safe.username || safe.email, 60 * 60 * 12, newUser.tokenVersion);
+      res.status(201).json({ token, user: safe });
+    });
   });
 
   app.post('/api/auth/login', (req, res) => {
@@ -470,7 +500,10 @@ async function createApp(): Promise<void> {
       user.lastLoginAt = new Date().toISOString();
       saveAuthStore(store);
       const safe = sanitizeUser(user);
-      res.json({ token: signToken(safe.role, safe.id, safe.username || safe.email), user: safe });
+      res.json({
+        token: signToken(safe.role, safe.id, safe.username || safe.email, 60 * 60 * 12, user.tokenVersion ?? 1),
+        user: safe,
+      });
       return;
     }
 
@@ -492,7 +525,10 @@ async function createApp(): Promise<void> {
         createdAt: store.updatedAt,
         lastLoginAt: new Date().toISOString(),
       };
-      res.json({ token: signToken('owner', 'legacy-owner', 'owner'), user: legacyUser });
+      res.json({
+        token: signToken('owner', 'legacy-owner', 'owner', 60 * 60 * 12, store.ownerTokenVersion ?? 1),
+        user: legacyUser,
+      });
       return;
     }
 
@@ -537,12 +573,16 @@ async function createApp(): Promise<void> {
         active: true,
         createdAt: nowIso,
         lastLoginAt: nowIso,
+        tokenVersion: 1,
       };
       store.users.push(upgraded);
       store.ownerPassword = null;
       saveAuthStore(store);
       const safe = sanitizeUser(upgraded);
-      res.json({ token: signToken('owner', safe.id, safe.username || safe.email), user: safe });
+      res.json({
+        token: signToken('owner', safe.id, safe.username || safe.email, 60 * 60 * 12, upgraded.tokenVersion),
+        user: safe,
+      });
       return;
     }
 
@@ -589,8 +629,10 @@ async function createApp(): Promise<void> {
         return;
       }
       store.ownerPassword = hashPassword(pw.password);
+      store.ownerTokenVersion = (store.ownerTokenVersion ?? 1) + 1;
       saveAuthStore(store);
-      res.json({ ok: true });
+      const token = signToken('owner', 'legacy-owner', 'owner', 60 * 60 * 12, store.ownerTokenVersion);
+      res.json({ ok: true, token });
       return;
     }
 
@@ -600,8 +642,10 @@ async function createApp(): Promise<void> {
       return;
     }
     user.password = hashPassword(pw.password);
+    user.tokenVersion = (user.tokenVersion ?? 1) + 1;
     saveAuthStore(store);
-    res.json({ ok: true });
+    const token = signToken(user.role, user.id, user.username || user.email, 60 * 60 * 12, user.tokenVersion);
+    res.json({ ok: true, token });
   });
 
   // ---------- STAFF USER MANAGEMENT (STORE OWNER ONLY) ----------
@@ -640,6 +684,7 @@ async function createApp(): Promise<void> {
       active: true,
       createdAt: new Date().toISOString(),
       lastLoginAt: null,
+      tokenVersion: 1,
     };
     store.users.push(user);
     saveAuthStore(store);
@@ -684,6 +729,7 @@ async function createApp(): Promise<void> {
       return;
     }
 
+    let bumpTokenVersion = false;
     if (typeof req.body?.newPassword === 'string' && req.body.newPassword.length > 0) {
       const pw = validatePasswordPair(req.body.newPassword, req.body.newPassword, 4);
       if (!pw.ok) {
@@ -691,6 +737,13 @@ async function createApp(): Promise<void> {
         return;
       }
       user.password = hashPassword(pw.password);
+      bumpTokenVersion = true;
+    }
+    if (nextActive === false || nextRole !== user.role) {
+      bumpTokenVersion = true;
+    }
+    if (bumpTokenVersion) {
+      user.tokenVersion = (user.tokenVersion ?? 1) + 1;
     }
 
     user.displayName = profile.displayName;
@@ -727,11 +780,20 @@ async function createApp(): Promise<void> {
 
   // ---------- LEGACY OWNER PASSWORD COMPATIBILITY ROUTES ----------
   app.post('/api/auth/owner/login', (req, res) => {
+    const throttleKey = '__legacy_owner__';
+    const throttleCheck = loginThrottle.check(throttleKey);
+    if (!throttleCheck.allowed) {
+      res.status(429).json({
+        error: `تم إيقاف المحاولات مؤقتاً لكثرة الأخطاء. أعد المحاولة بعد ${throttleCheck.waitSec} ثانية`,
+      });
+      return;
+    }
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const store = loadAuthStore();
     if (store.ownerPassword && verifyPassword(password, store.ownerPassword)) {
+      loginThrottle.clear(throttleKey);
       res.json({
-        token: signToken('owner', 'legacy-owner', 'owner'),
+        token: signToken('owner', 'legacy-owner', 'owner', 60 * 60 * 12, store.ownerTokenVersion ?? 1),
         user: {
           id: 'legacy-owner',
           displayName: 'مالك المحل',
@@ -747,10 +809,15 @@ async function createApp(): Promise<void> {
     }
     const ownerUser = store.users.find((u) => u.role === 'owner' && u.active !== false && verifyPassword(password, u.password));
     if (ownerUser) {
+      loginThrottle.clear(throttleKey);
       const safe = sanitizeUser(ownerUser);
-      res.json({ token: signToken('owner', safe.id, safe.username || safe.email), user: safe });
+      res.json({
+        token: signToken('owner', safe.id, safe.username || safe.email, 60 * 60 * 12, ownerUser.tokenVersion ?? 1),
+        user: safe,
+      });
       return;
     }
+    loginThrottle.recordFailure(throttleKey);
     res.status(401).json({ error: 'كلمة المرور غير صحيحة' });
   });
 
@@ -894,26 +961,54 @@ async function createApp(): Promise<void> {
       res.status(400).json({ error: 'Invalid state payload' });
       return;
     }
-    const allowedKeys = [
-      'products',
-      'customers',
-      'sales',
-      'shifts',
-      'auditLogs',
-      'receiptSettings',
-      'theme',
-      'deviceId',
-      'nextInvoiceNumber',
-    ];
-    const sanitized: Record<string, unknown> = {};
-    for (const key of allowedKeys) {
-      if (key in payload) {
-        sanitized[key] = (payload as Record<string, unknown>)[key];
+    const arrayKeys = ['products', 'customers', 'sales', 'shifts', 'auditLogs'];
+    for (const k of arrayKeys) {
+      if (k in payload) {
+        const val = (payload as Record<string, unknown>)[k];
+        if (!Array.isArray(val)) {
+          res.status(400).json({ error: `Invalid ${k} array` });
+          return;
+        }
+        for (const item of val) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            res.status(400).json({ error: `Invalid element in ${k}` });
+            return;
+          }
+        }
       }
     }
-    sanitized.syncedAt = new Date().toISOString();
-    writeJsonAtomic(STATE_FILE, sanitized);
-    res.json({ ok: true, syncedAt: sanitized.syncedAt });
+    try {
+      const existing = readJsonSafe<Record<string, unknown>>(STATE_FILE, {});
+      const allowedKeys = [
+        'products',
+        'customers',
+        'sales',
+        'shifts',
+        'auditLogs',
+        'receiptSettings',
+        'theme',
+        'deviceId',
+        'nextInvoiceNumber',
+        'pendingDeletes',
+        'updatedAt',
+      ];
+      const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype']);
+      const sanitized: Record<string, unknown> = Object.create(null);
+      for (const [ek, ev] of Object.entries(existing)) {
+        if (!forbiddenKeys.has(ek)) sanitized[ek] = ev;
+      }
+      for (const key of allowedKeys) {
+        if (Object.prototype.hasOwnProperty.call(payload, key) && !forbiddenKeys.has(key)) {
+          sanitized[key] = (payload as Record<string, unknown>)[key];
+        }
+      }
+      sanitized.syncedAt = new Date().toISOString();
+      writeJsonAtomic(STATE_FILE, sanitized);
+      res.json({ ok: true, syncedAt: sanitized.syncedAt });
+    } catch (err) {
+      console.error('Failed to persist store state:', err instanceof Error ? err.message : 'unknown error');
+      res.status(500).json({ error: 'تعذر حفظ بيانات المتجر على الخادم' });
+    }
   });
 
   app.use('/api', (_req, res) => {
@@ -935,10 +1030,27 @@ async function createApp(): Promise<void> {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Mamlakat Al-Ghadha POS v2.4 running on http://localhost:${PORT}`);
   });
+
+  const gracefulClose = (signal: string) => {
+    console.log(`Received ${signal}, shutting down server cleanly...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGINT', () => gracefulClose('SIGINT'));
+  process.on('SIGTERM', () => gracefulClose('SIGTERM'));
 }
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err instanceof Error ? err.message : String(err));
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection:', reason instanceof Error ? reason.message : String(reason));
+});
 
 createApp().catch((err) => {
   console.error('Failed to start server:', err);

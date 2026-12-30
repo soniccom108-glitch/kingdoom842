@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import type { ReceiptSettings, SaleRecord } from '../types/pos';
 import { formatDateTimeAr } from '../utils/posMath';
+import { formatMoney, getSaleCurrencyDisplay } from '../utils/currency';
 
 interface ReceiptPaperProps {
   settings: ReceiptSettings;
@@ -55,31 +56,69 @@ const SAMPLE_SALE: SaleRecord = {
 
 function isSafeImageSrc(url: string): boolean {
   if (!url) return false;
-  return url.startsWith('data:image/png;base64,') ||
+  return (
+    url.startsWith('data:image/png;base64,') ||
     url.startsWith('data:image/jpeg;base64,') ||
     url.startsWith('data:image/webp;base64,') ||
-    url.startsWith('data:image/gif;base64,');
+    url.startsWith('data:image/gif;base64,')
+  );
 }
 
 export const ReceiptPaper: React.FC<ReceiptPaperProps> = ({ settings, sale, className = '' }) => {
+  const isRealSale = Boolean(sale);
   const data = sale || SAMPLE_SALE;
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
+
+  // For real historical invoices, strictly preserve their saved currency & exchange rate snapshot.
+  // For the preview sample (when no sale is passed), reflect live currency settings.
+  const currencyInfo = isRealSale
+    ? getSaleCurrencyDisplay(sale, settings)
+    : getSaleCurrencyDisplay(
+        settings.showDualCurrency && settings.secondaryCurrency && (settings.exchangeRate ?? 0) > 0
+          ? {
+              ...SAMPLE_SALE,
+              currency: settings.currency,
+              primaryDecimals: settings.primaryDecimals,
+              secondaryCurrency: settings.secondaryCurrency,
+              secondaryDecimals: settings.secondaryDecimals,
+              exchangeRate: settings.exchangeRate,
+            }
+          : {
+              ...SAMPLE_SALE,
+              currency: settings.currency,
+              primaryDecimals: settings.primaryDecimals,
+            },
+        settings
+      );
 
   useEffect(() => {
     if (!settings.showQr) {
       setQrDataUrl('');
       return;
     }
-    const payload = [
+    const parts = [
       `SHOP:${settings.shopName}`,
       `TAX:${settings.taxNumber || 'N/A'}`,
       `INV:#${data.invoiceNumber}`,
       `DATE:${data.createdAt}`,
-      `TOTAL:${data.total.toFixed(2)} ${settings.currency}`,
-    ].join('|');
+      `TOTAL:${formatMoney(data.total, currencyInfo.currency, currencyInfo.primaryDecimals)}`,
+    ];
+    if (data.status === 'refunded') {
+      parts.push('STATUS:REFUNDED');
+    }
+    if (currencyInfo.hasSecondary && currencyInfo.exchangeRate) {
+      parts.push(`RATE:${currencyInfo.exchangeRate}`);
+      parts.push(
+        `TOTAL2:${formatMoney(
+          currencyInfo.secondaryTotal,
+          currencyInfo.secondaryCurrency,
+          currencyInfo.secondaryDecimals
+        )}`
+      );
+    }
 
     let cancelled = false;
-    QRCode.toDataURL(payload, {
+    QRCode.toDataURL(parts.join('|'), {
       margin: 1,
       width: settings.template === '58mm' ? 110 : 140,
       color: { dark: '#000000', light: '#FFFFFF' },
@@ -94,7 +133,23 @@ export const ReceiptPaper: React.FC<ReceiptPaperProps> = ({ settings, sale, clas
     return () => {
       cancelled = true;
     };
-  }, [settings.showQr, settings.shopName, settings.taxNumber, settings.currency, settings.template, data.invoiceNumber, data.createdAt, data.total]);
+  }, [
+    settings.showQr,
+    settings.shopName,
+    settings.taxNumber,
+    settings.template,
+    data.invoiceNumber,
+    data.createdAt,
+    data.total,
+    data.status,
+    currencyInfo.currency,
+    currencyInfo.primaryDecimals,
+    currencyInfo.hasSecondary,
+    currencyInfo.exchangeRate,
+    currencyInfo.secondaryCurrency,
+    currencyInfo.secondaryDecimals,
+    currencyInfo.secondaryTotal,
+  ]);
 
   const widthClass =
     settings.template === '58mm'
@@ -104,6 +159,7 @@ export const ReceiptPaper: React.FC<ReceiptPaperProps> = ({ settings, sale, clas
       : 'max-w-[330px] receipt-paper-80mm text-[12px] p-5';
 
   const safeLogo = isSafeImageSrc(settings.logoImageDataUrl);
+  const pDec = currencyInfo.primaryDecimals;
 
   return (
     <div
@@ -111,7 +167,13 @@ export const ReceiptPaper: React.FC<ReceiptPaperProps> = ({ settings, sale, clas
       className={`mx-auto w-full bg-white text-slate-900 rounded-xl border border-slate-200 shadow-lg font-normal ${widthClass} ${className}`}
     >
       {/* Header */}
-      <div className={settings.template === 'a4' ? 'flex items-start justify-between border-b-2 border-slate-900 pb-4 mb-5' : 'text-center border-b border-dashed border-slate-400 pb-3 mb-3'}>
+      <div
+        className={
+          settings.template === 'a4'
+            ? 'flex items-start justify-between border-b-2 border-slate-900 pb-4 mb-5'
+            : 'text-center border-b border-dashed border-slate-400 pb-3 mb-3'
+        }
+      >
         <div className={settings.template === 'a4' ? 'flex items-center gap-4' : ''}>
           {settings.logoMode === 'image' && safeLogo ? (
             <img
@@ -135,7 +197,13 @@ export const ReceiptPaper: React.FC<ReceiptPaperProps> = ({ settings, sale, clas
             </div>
           )}
           <div>
-            <h3 className={settings.template === 'a4' ? 'text-xl font-extrabold text-slate-900' : 'text-base font-extrabold text-slate-900'}>
+            <h3
+              className={
+                settings.template === 'a4'
+                  ? 'text-xl font-extrabold text-slate-900'
+                  : 'text-base font-extrabold text-slate-900'
+              }
+            >
               {settings.shopName || 'مملكة الغذاء'}
             </h3>
             {settings.address && <p className="text-slate-600 text-[0.9em] mt-0.5">{settings.address}</p>}
@@ -147,8 +215,16 @@ export const ReceiptPaper: React.FC<ReceiptPaperProps> = ({ settings, sale, clas
           </div>
         </div>
 
-        <div className={settings.template === 'a4' ? 'text-left space-y-1 text-xs' : 'mt-2 pt-2 border-t border-dashed border-slate-300 flex flex-wrap justify-between gap-1 text-[0.88em] text-slate-700'}>
-          <div className="font-bold">فاتورة <span dir="ltr" className="tabular-nums">#{data.invoiceNumber}</span></div>
+        <div
+          className={
+            settings.template === 'a4'
+              ? 'text-left space-y-1 text-xs'
+              : 'mt-2 pt-2 border-t border-dashed border-slate-300 flex flex-wrap justify-between gap-1 text-[0.88em] text-slate-700'
+          }
+        >
+          <div className="font-bold">
+            فاتورة <span dir="ltr" className="tabular-nums">#{data.invoiceNumber}</span>
+          </div>
           <div>{formatDateTimeAr(data.createdAt)}</div>
           <div>الدفع: {data.paymentMode === 'cash' ? 'نقدي' : 'آجل (دين)'}</div>
           {settings.taxNumber && (
@@ -161,6 +237,17 @@ export const ReceiptPaper: React.FC<ReceiptPaperProps> = ({ settings, sale, clas
           )}
         </div>
       </div>
+
+      {data.status === 'refunded' && (
+        <div className="mb-3 rounded-lg border-2 border-red-600 bg-red-50 px-2.5 py-2 text-center text-red-700">
+          <div className="font-extrabold text-[1.05em]">فاتورة مسترجعة / REFUNDED</div>
+          {data.refundReason && (
+            <div className="text-[0.85em] font-semibold mt-0.5 break-words">
+              السبب: {data.refundReason}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Line Items */}
       <table className="w-full border-collapse mb-3">
@@ -175,10 +262,10 @@ export const ReceiptPaper: React.FC<ReceiptPaperProps> = ({ settings, sale, clas
         <tbody>
           {data.items.map((item, idx) => (
             <tr key={`${item.productId}-${idx}`} className="border-b border-dotted border-slate-200">
-              <td className="py-1.5 font-semibold text-slate-900">{item.name}</td>
+              <td className="py-1.5 font-semibold text-slate-900 break-words">{item.name}</td>
               <td className="py-1.5 text-center tabular-nums">{item.qty}</td>
-              <td className="py-1.5 text-left tabular-nums">{item.price.toFixed(2)}</td>
-              <td className="py-1.5 text-left font-bold tabular-nums">{item.lineTotal.toFixed(2)}</td>
+              <td className="py-1.5 text-left tabular-nums">{item.price.toFixed(pDec)}</td>
+              <td className="py-1.5 text-left font-bold tabular-nums">{item.lineTotal.toFixed(pDec)}</td>
             </tr>
           ))}
         </tbody>
@@ -189,35 +276,57 @@ export const ReceiptPaper: React.FC<ReceiptPaperProps> = ({ settings, sale, clas
         <div className="flex justify-between">
           <span className="text-slate-600">المجموع الفرعي</span>
           <span className="tabular-nums font-semibold" dir="ltr">
-            {data.subtotal.toFixed(2)} {settings.currency}
+            {formatMoney(data.subtotal, currencyInfo.currency, pDec)}
           </span>
         </div>
         {data.discount > 0 && (
           <div className="flex justify-between text-emerald-700">
             <span>الخصم</span>
             <span className="tabular-nums font-semibold" dir="ltr">
-              -{data.discount.toFixed(2)} {settings.currency}
+              -{formatMoney(data.discount, currencyInfo.currency, pDec)}
             </span>
           </div>
         )}
         <div className="flex justify-between text-[1.15em] font-extrabold border-t border-slate-300 pt-1.5 mt-1.5">
           <span>الإجمالي النهائي</span>
           <span className="tabular-nums" dir="ltr">
-            {data.total.toFixed(2)} {settings.currency}
+            {formatMoney(data.total, currencyInfo.currency, pDec)}
           </span>
         </div>
+
+        {currencyInfo.hasSecondary && currencyInfo.exchangeRate && (
+          <div className="rounded-md bg-slate-50 border border-slate-200 px-2 py-1.5 space-y-0.5 text-[0.9em]">
+            <div className="flex justify-between font-bold text-slate-800">
+              <span>المعادل ({currencyInfo.secondaryCurrency})</span>
+              <span className="tabular-nums" dir="ltr">
+                {formatMoney(
+                  currencyInfo.secondaryTotal,
+                  currencyInfo.secondaryCurrency,
+                  currencyInfo.secondaryDecimals
+                )}
+              </span>
+            </div>
+            <div className="flex justify-between text-[0.82em] text-slate-500">
+              <span>سعر الصرف المثبت</span>
+              <span className="tabular-nums" dir="ltr">
+                1 {currencyInfo.currency} = {currencyInfo.exchangeRate} {currencyInfo.secondaryCurrency}
+              </span>
+            </div>
+          </div>
+        )}
+
         {data.paymentMode === 'cash' && (
           <>
             <div className="flex justify-between text-slate-600">
               <span>المدفوع</span>
               <span className="tabular-nums" dir="ltr">
-                {data.paidAmount.toFixed(2)} {settings.currency}
+                {formatMoney(data.paidAmount, currencyInfo.currency, pDec)}
               </span>
             </div>
             <div className="flex justify-between text-slate-800 font-bold">
               <span>الباقي للعميل</span>
               <span className="tabular-nums" dir="ltr">
-                {data.changeAmount.toFixed(2)} {settings.currency}
+                {formatMoney(data.changeAmount, currencyInfo.currency, pDec)}
               </span>
             </div>
           </>
@@ -231,7 +340,10 @@ export const ReceiptPaper: React.FC<ReceiptPaperProps> = ({ settings, sale, clas
             src={qrDataUrl}
             alt="رمز الاستجابة السريعة للفاتورة"
             className="mx-auto rounded-sm border border-slate-200 p-1 bg-white"
-            style={{ width: settings.template === '58mm' ? 88 : 112, height: settings.template === '58mm' ? 88 : 112 }}
+            style={{
+              width: settings.template === '58mm' ? 88 : 112,
+              height: settings.template === '58mm' ? 88 : 112,
+            }}
           />
           <p className="text-[10px] text-slate-500 mt-1">امسح الرمز للتحقق من الفاتورة الإلكترونية</p>
         </div>

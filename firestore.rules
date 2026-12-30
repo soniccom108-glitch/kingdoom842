@@ -49,7 +49,9 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'shopName', 'phone', 'address', 'footerNote',
           'taxNumber', 'currency', 'template', 'showQr',
-          'nextInvoiceNumber', 'createdAt', 'updatedAt'
+          'nextInvoiceNumber', 'createdAt', 'updatedAt',
+          'primaryDecimals', 'secondaryCurrency', 'secondaryDecimals',
+          'exchangeRate', 'showDualCurrency'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
@@ -62,6 +64,11 @@ service cloud.firestore {
         && data.template in ['80mm', '58mm', 'a4']
         && data.showQr is bool
         && isValidNumberRange(data.nextInvoiceNumber, 1, 100000000)
+        && (!('primaryDecimals' in data) || isValidNumberRange(data.primaryDecimals, 0, 4))
+        && (!('secondaryCurrency' in data) || (data.secondaryCurrency is string && data.secondaryCurrency.size() <= 12))
+        && (!('secondaryDecimals' in data) || isValidNumberRange(data.secondaryDecimals, 0, 4))
+        && (!('exchangeRate' in data) || isValidNumberRange(data.exchangeRate, 0.000001, 1000000000))
+        && (!('showDualCurrency' in data) || data.showDualCurrency is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -124,7 +131,10 @@ service cloud.firestore {
           'ownerId', 'invoiceNumber', 'saleDate', 'paymentMode',
           'customerId', 'customerName', 'items', 'subtotal', 'discount',
           'total', 'totalCost', 'netProfit', 'paidAmount', 'changeAmount',
-          'cashierRole', 'createdAt', 'updatedAt'
+          'cashierRole', 'createdAt', 'updatedAt',
+          'currency', 'primaryDecimals', 'secondaryCurrency', 'secondaryDecimals',
+          'exchangeRate', 'secondarySubtotal', 'secondaryDiscount',
+          'secondaryTotal', 'secondaryPaidAmount', 'secondaryChangeAmount'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
@@ -144,6 +154,16 @@ service cloud.firestore {
         && isValidNumberRange(data.paidAmount, 0, 100000000)
         && isValidNumberRange(data.changeAmount, 0, 100000000)
         && data.cashierRole in ['cashier', 'owner']
+        && (!('currency' in data) || (data.currency is string && data.currency.size() <= 12))
+        && (!('primaryDecimals' in data) || isValidNumberRange(data.primaryDecimals, 0, 4))
+        && (!('secondaryCurrency' in data) || (data.secondaryCurrency is string && data.secondaryCurrency.size() <= 12))
+        && (!('secondaryDecimals' in data) || isValidNumberRange(data.secondaryDecimals, 0, 4))
+        && (!('exchangeRate' in data) || isValidNumberRange(data.exchangeRate, 0.000001, 1000000000))
+        && (!('secondarySubtotal' in data) || isValidNumberRange(data.secondarySubtotal, 0, 1000000000000))
+        && (!('secondaryDiscount' in data) || isValidNumberRange(data.secondaryDiscount, 0, 1000000000000))
+        && (!('secondaryTotal' in data) || isValidNumberRange(data.secondaryTotal, 0, 1000000000000))
+        && (!('secondaryPaidAmount' in data) || isValidNumberRange(data.secondaryPaidAmount, 0, 1000000000000))
+        && (!('secondaryChangeAmount' in data) || isValidNumberRange(data.secondaryChangeAmount, 0, 1000000000000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -198,7 +218,9 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'shopName', 'phone', 'address', 'footerNote', 'taxNumber',
-          'currency', 'template', 'showQr', 'nextInvoiceNumber', 'updatedAt'
+          'currency', 'template', 'showQr', 'nextInvoiceNumber', 'updatedAt',
+          'primaryDecimals', 'secondaryCurrency', 'secondaryDecimals',
+          'exchangeRate', 'showDualCurrency'
         ]);
 
       allow delete: if isValidId(storeId)

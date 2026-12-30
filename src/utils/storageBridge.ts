@@ -17,6 +17,9 @@ export interface DesktopBridge {
   getDbPath?: () => Promise<string>;
   listPrinters?: () => Promise<DesktopPrinterInfo[]>;
   openDrawer?: (options: { host: string; port?: number }) => Promise<boolean>;
+  createBackup?: (label?: string) => Promise<{ fileName: string; path: string; createdAt: string }>;
+  listBackups?: () => Promise<string[]>;
+  restoreBackup?: (fileName: string) => Promise<boolean>;
   printReceipt?: (options: {
     mode?: PrinterMode;
     template: '80mm' | '58mm' | 'a4';
@@ -28,6 +31,11 @@ export interface DesktopBridge {
     settings?: ReceiptSettings;
     sale?: SaleRecord | null;
   }) => Promise<boolean>;
+}
+
+export interface SaveStateResult {
+  ok: boolean;
+  error?: string;
 }
 
 declare global {
@@ -119,30 +127,65 @@ export async function loadInitialPosState(): Promise<PosAppState> {
   return seeded;
 }
 
-export function savePosStateLocal(state: PosAppState): void {
+export function savePosStateLocal(
+  state: PosAppState,
+  onAsyncError?: (message: string) => void
+): SaveStateResult {
+  let result: SaveStateResult = { ok: true };
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // Ignore storage quota issues gracefully
+  } catch (err) {
+    const msg =
+      err instanceof DOMException && err.name === 'QuotaExceededError'
+        ? 'مساحة التخزين المحلي ممتلئة — يرجى أخذ نسخة احتياطية وتفريغ السجلات القديمة'
+        : 'تعذر حفظ البيانات محلياً في المتصفح';
+    result = { ok: false, error: msg };
   }
 
   if (window.desktopAPI?.saveState) {
-    window.desktopAPI.saveState(state).catch(() => {});
+    window.desktopAPI.saveState(state).catch(() => {
+      onAsyncError?.('تعذر حفظ البيانات في قاعدة البيانات المحلية (SQLite)');
+    });
   }
+
+  return result;
 }
 
 let syncTimer: number | null = null;
+let pendingSyncState: PosAppState | null = null;
+
+function sendStateSync(state: PosAppState, keepalive = false): void {
+  fetch('/api/store/state', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ state }),
+    keepalive,
+  }).catch(() => {
+    // Offline-first: ignore sync error silently
+  });
+}
+
 export function scheduleServerSync(state: PosAppState): void {
+  if (isElectronDesktop()) return;
+  pendingSyncState = state;
   if (syncTimer !== null) {
     window.clearTimeout(syncTimer);
   }
   syncTimer = window.setTimeout(() => {
-    fetch('/api/store/state', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ state }),
-    }).catch(() => {
-      // Offline-first: ignore sync error silently
-    });
+    syncTimer = null;
+    const snap = pendingSyncState;
+    pendingSyncState = null;
+    if (snap) sendStateSync(snap, false);
   }, 600);
+}
+
+export function flushServerSync(): void {
+  if (isElectronDesktop()) return;
+  if (syncTimer !== null) {
+    window.clearTimeout(syncTimer);
+    syncTimer = null;
+  }
+  const snap = pendingSyncState;
+  pendingSyncState = null;
+  if (snap) sendStateSync(snap, true);
 }

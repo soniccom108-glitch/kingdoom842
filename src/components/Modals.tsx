@@ -7,7 +7,7 @@ import {
   ArrowLeftRight,
 } from 'lucide-react';
 import type { Customer, Product, ReceiptSettings, SaleRecord } from '../types/pos';
-import { calculateShiftReconciliation, formatCurrency } from '../utils/posMath';
+import { calculateShiftReconciliation, formatCurrency, validateProductInput } from '../utils/posMath';
 import { ReceiptPaper } from './ReceiptPaper';
 
 interface ModalShellProps {
@@ -65,11 +65,17 @@ const ModalShell: React.FC<ModalShellProps> = ({
 /* ---------- PRODUCT ADD / EDIT MODAL ---------- */
 interface ProductModalProps {
   product: Product | null;
+  existingProducts?: Product[];
   onClose: () => void;
-  onSave: (product: Product) => void;
+  onSave: (product: Product, adjustmentReason?: string) => void;
 }
 
-export const ProductModal: React.FC<ProductModalProps> = ({ product, onClose, onSave }) => {
+export const ProductModal: React.FC<ProductModalProps> = ({
+  product,
+  existingProducts = [],
+  onClose,
+  onSave,
+}) => {
   const [name, setName] = useState(product?.name ?? '');
   const [barcode, setBarcode] = useState(product?.barcode ?? `6281${String(Date.now()).slice(-8)}`);
   const [category, setCategory] = useState(product?.category ?? 'الحبوب والبقوليات');
@@ -79,31 +85,63 @@ export const ProductModal: React.FC<ProductModalProps> = ({ product, onClose, on
   const [minStock, setMinStock] = useState(product ? String(product.minStock) : '5');
   const [unit, setUnit] = useState(product?.unit ?? 'حبة');
   const [expiryDate, setExpiryDate] = useState(product?.expiryDate ?? '');
+  const [adjustmentReason, setAdjustmentReason] = useState('');
+  const [error, setError] = useState<string | null>(null);
+
+  const stockChanged = Boolean(product && Number(stock) !== product.stock);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const numPrice = Number(price);
-    const numCost = Number(cost || 0);
-    if (!name.trim() || Number.isNaN(numPrice) || numPrice < 0) return;
+    const numCost = cost === '' ? 0 : Number(cost);
+    const numStock = Number(stock);
+    const numMinStock = minStock === '' ? 0 : Number(minStock);
 
-    onSave({
-      id: product?.id ?? `p-${Date.now()}`,
+    const candidate = {
       name: name.trim(),
       barcode: barcode.trim(),
       category: category.trim() || 'مواد غذائية',
-      price: Math.round(numPrice * 100) / 100,
-      cost: Math.max(0, Math.round(numCost * 100) / 100),
-      stock: Math.max(0, Math.floor(Number(stock) || 0)),
-      minStock: Math.max(0, Math.floor(Number(minStock) || 0)),
+      price: Number.isFinite(numPrice) ? Math.round(numPrice * 100) / 100 : NaN,
+      cost: Number.isFinite(numCost) ? Math.round(numCost * 100) / 100 : NaN,
+      stock: Number.isFinite(numStock) ? Math.floor(numStock) : NaN,
+      minStock: Number.isFinite(numMinStock) ? Math.floor(numMinStock) : NaN,
       unit: unit.trim() || 'حبة',
       expiryDate: expiryDate || undefined,
-    });
+    };
+
+    const validation = validateProductInput(candidate, existingProducts, product?.id);
+    if (!validation.ok) {
+      setError(validation.error);
+      return;
+    }
+
+    setError(null);
+    onSave(
+      {
+        id: product?.id ?? `p-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        ...candidate,
+      },
+      stockChanged ? adjustmentReason.trim() || undefined : undefined
+    );
     onClose();
   };
 
   return (
     <ModalShell title={product ? 'تعديل بيانات الصنف' : 'إضافة صنف جديد للمخزون'} onClose={onClose} maxWidthClass="max-w-lg">
       <form onSubmit={handleSubmit} className="space-y-3.5">
+        {error && (
+          <div
+            className="rounded-xl p-3 border text-xs font-bold"
+            role="alert"
+            style={{
+              backgroundColor: 'var(--danger-soft)',
+              color: 'var(--danger)',
+              borderColor: 'color-mix(in srgb, var(--danger) 40%, transparent)',
+            }}
+          >
+            {error}
+          </div>
+        )}
         <div>
           <label htmlFor="prod-name" className="block text-xs font-bold mb-1">اسم الصنف</label>
           <input id="prod-name" type="text" required value={name} onChange={(e) => setName(e.target.value)} className="pos-input w-full rounded-xl px-3 py-2 text-sm font-semibold" />
@@ -131,17 +169,32 @@ export const ProductModal: React.FC<ProductModalProps> = ({ product, onClose, on
         <div className="grid grid-cols-3 gap-3">
           <div>
             <label htmlFor="prod-stock" className="block text-xs font-bold mb-1">الكمية</label>
-            <input id="prod-stock" type="number" min={0} required value={stock} onChange={(e) => setStock(e.target.value)} className="pos-input w-full rounded-xl px-3 py-2 text-sm font-bold tabular-nums" />
+            <input id="prod-stock" type="number" min={0} step="1" required value={stock} onChange={(e) => setStock(e.target.value)} className="pos-input w-full rounded-xl px-3 py-2 text-sm font-bold tabular-nums" />
           </div>
           <div>
             <label htmlFor="prod-min" className="block text-xs font-bold mb-1">الحد الأدنى</label>
-            <input id="prod-min" type="number" min={0} required value={minStock} onChange={(e) => setMinStock(e.target.value)} className="pos-input w-full rounded-xl px-3 py-2 text-sm font-bold tabular-nums" />
+            <input id="prod-min" type="number" min={0} step="1" required value={minStock} onChange={(e) => setMinStock(e.target.value)} className="pos-input w-full rounded-xl px-3 py-2 text-sm font-bold tabular-nums" />
           </div>
           <div>
             <label htmlFor="prod-unit" className="block text-xs font-bold mb-1">الوحدة</label>
             <input id="prod-unit" type="text" required value={unit} onChange={(e) => setUnit(e.target.value)} className="pos-input w-full rounded-xl px-3 py-2 text-sm font-semibold" />
           </div>
         </div>
+        {stockChanged && (
+          <div>
+            <label htmlFor="prod-adjust-reason" className="block text-xs font-bold mb-1">
+              سبب تعديل الكمية (توريد / تالف / جرد)
+            </label>
+            <input
+              id="prod-adjust-reason"
+              type="text"
+              placeholder="مثال: بضاعة تالفة أو تسوية جرد"
+              value={adjustmentReason}
+              onChange={(e) => setAdjustmentReason(e.target.value)}
+              className="pos-input w-full rounded-xl px-3 py-2 text-sm font-semibold"
+            />
+          </div>
+        )}
         <div>
           <label htmlFor="prod-exp" className="block text-xs font-bold mb-1">تاريخ الانتهاء (اختياري)</label>
           <input id="prod-exp" type="date" value={expiryDate} onChange={(e) => setExpiryDate(e.target.value)} className="pos-input w-full rounded-xl px-3 py-2 text-sm font-semibold" />
@@ -218,34 +271,60 @@ interface DebtPaymentModalProps {
   onConfirmPayment: (customerId: string, amount: number, note: string) => void;
 }
 
-export const DebtPaymentModal: React.FC<DebtPaymentModalProps> = ({
+export const DebtPaymentModal: React.FC<DebtPaymentModalProps & { primaryDecimals?: number }> = ({
   customer,
   currency,
+  primaryDecimals = 2,
   onClose,
   onConfirmPayment,
 }) => {
   const [amount, setAmount] = useState(String(customer.debt));
   const [note, setNote] = useState('دفعة نقدية');
+  const [error, setError] = useState<string | null>(null);
 
-  const numAmount = Math.max(0, Math.min(customer.debt, Number(amount) || 0));
+  const rawNum = Number(amount);
+  const isValidAmount = Number.isFinite(rawNum) && rawNum > 0 && rawNum <= customer.debt;
+  const factor = Math.pow(10, primaryDecimals);
+  const numAmount = isValidAmount ? Math.round(rawNum * factor) / factor : 0;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (numAmount <= 0) return;
-    onConfirmPayment(customer.id, Math.round(numAmount * 100) / 100, note.trim() || 'دفعة سداد');
+    if (!Number.isFinite(rawNum) || rawNum <= 0) {
+      setError('أدخل مبلغ سداد صالح أكبر من صفر');
+      return;
+    }
+    if (rawNum > customer.debt) {
+      setError(`المبلغ يتجاوز الدين الحالي (${formatCurrency(customer.debt, currency, primaryDecimals)})`);
+      return;
+    }
+    setError(null);
+    onConfirmPayment(customer.id, numAmount, note.trim() || 'دفعة سداد');
     onClose();
   };
 
   return (
     <ModalShell title={`تسجيل سداد — ${customer.name}`} onClose={onClose}>
       <form onSubmit={handleSubmit} className="space-y-4">
+        {error && (
+          <div
+            className="rounded-xl p-3 border text-xs font-bold"
+            role="alert"
+            style={{
+              backgroundColor: 'var(--danger-soft)',
+              color: 'var(--danger)',
+              borderColor: 'color-mix(in srgb, var(--danger) 40%, transparent)',
+            }}
+          >
+            {error}
+          </div>
+        )}
         <div
           className="rounded-xl p-3.5 border flex items-center justify-between"
           style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-color)' }}
         >
           <span className="text-xs font-bold" style={{ color: 'var(--text-secondary)' }}>الدين الحالي</span>
           <span className="text-xl font-extrabold tabular-nums" style={{ color: 'var(--accent)' }}>
-            {formatCurrency(customer.debt, currency)}
+            {formatCurrency(customer.debt, currency, primaryDecimals)}
           </span>
         </div>
 
@@ -277,7 +356,7 @@ export const DebtPaymentModal: React.FC<DebtPaymentModalProps> = ({
 
         <button type="submit" className="btn-accent w-full rounded-xl py-2.5 text-sm inline-flex items-center justify-center gap-2 cursor-pointer">
           <Wallet className="w-4 h-4" />
-          تأكيد سداد {formatCurrency(numAmount, currency)}
+          تأكيد سداد {formatCurrency(numAmount, currency, primaryDecimals)}
         </button>
       </form>
     </ModalShell>
@@ -293,28 +372,33 @@ interface ShiftHandoverModalProps {
   onCloseShift: (payload: { openingCash: number; actualCash: number; note: string }) => void;
 }
 
-export const ShiftHandoverModal: React.FC<ShiftHandoverModalProps> = ({
+export const ShiftHandoverModal: React.FC<ShiftHandoverModalProps & { primaryDecimals?: number }> = ({
   cashSales,
   creditSales,
   currency,
+  primaryDecimals = 2,
   onClose,
   onCloseShift,
 }) => {
-  const [openingCash, setOpeningCash] = useState('100');
-  const [actualCash, setActualCash] = useState(String(Math.round((100 + cashSales) * 100) / 100));
+  const factor = Math.pow(10, primaryDecimals);
+  const [openingCash, setOpeningCash] = useState('0');
+  const [actualCash, setActualCash] = useState(String(Math.round(cashSales * factor) / factor));
   const [note, setNote] = useState('');
 
+  const safeOpen = Number.isFinite(Number(openingCash)) ? Math.max(0, Number(openingCash)) : 0;
+  const safeActual = Number.isFinite(Number(actualCash)) ? Math.max(0, Number(actualCash)) : 0;
+
   const { expectedCash, variance } = calculateShiftReconciliation(
-    Number(openingCash) || 0,
+    safeOpen,
     cashSales,
-    Number(actualCash) || 0
+    safeActual
   );
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     onCloseShift({
-      openingCash: Math.max(0, Number(openingCash) || 0),
-      actualCash: Math.max(0, Number(actualCash) || 0),
+      openingCash: safeOpen,
+      actualCash: safeActual,
       note: note.trim(),
     });
     onClose();
@@ -329,11 +413,11 @@ export const ShiftHandoverModal: React.FC<ShiftHandoverModalProps> = ({
         >
           <div>
             <div style={{ color: 'var(--text-secondary)' }}>المبيعات النقدية</div>
-            <div className="text-base font-extrabold tabular-nums">{formatCurrency(cashSales, currency)}</div>
+            <div className="text-base font-extrabold tabular-nums">{formatCurrency(cashSales, currency, primaryDecimals)}</div>
           </div>
           <div>
             <div style={{ color: 'var(--text-secondary)' }}>المبيعات الآجلة</div>
-            <div className="text-base font-extrabold tabular-nums">{formatCurrency(creditSales, currency)}</div>
+            <div className="text-base font-extrabold tabular-nums">{formatCurrency(creditSales, currency, primaryDecimals)}</div>
           </div>
         </div>
 
@@ -356,10 +440,10 @@ export const ShiftHandoverModal: React.FC<ShiftHandoverModalProps> = ({
               : { backgroundColor: 'var(--danger-soft)', color: 'var(--danger)', borderColor: 'var(--danger)' }
           }
         >
-          <span>المتوقع: {formatCurrency(expectedCash, currency)}</span>
+          <span>المتوقع: {formatCurrency(expectedCash, currency, primaryDecimals)}</span>
           <span>
             الفرق: {variance > 0 ? '+' : ''}
-            {formatCurrency(variance, currency)}
+            {formatCurrency(variance, currency, primaryDecimals)}
           </span>
         </div>
 
@@ -381,6 +465,8 @@ export const ShiftHandoverModal: React.FC<ShiftHandoverModalProps> = ({
 interface SaleReceiptModalProps {
   sale: SaleRecord;
   settings: ReceiptSettings;
+  isOwner?: boolean;
+  onRefundSale?: (saleId: string, reason: string) => void;
   onClose: () => void;
   onPrint: () => void;
 }
@@ -388,27 +474,43 @@ interface SaleReceiptModalProps {
 export const SaleReceiptModal: React.FC<SaleReceiptModalProps> = ({
   sale,
   settings,
+  isOwner = false,
+  onRefundSale,
   onClose,
   onPrint,
 }) => {
+  const [confirmRefund, setConfirmRefund] = useState(false);
+  const [refundReason, setRefundReason] = useState('');
+  const isRefunded = sale.status === 'refunded';
+
   return (
     <ModalShell
-      title={`تم إتمام البيع — فاتورة #${sale.invoiceNumber}`}
+      title={isRefunded ? `فاتورة مسترجعة #${sale.invoiceNumber}` : `تم إتمام البيع — فاتورة #${sale.invoiceNumber}`}
       onClose={onClose}
       maxWidthClass={settings.template === 'a4' ? 'max-w-3xl' : 'max-w-md'}
     >
       <div className="space-y-4">
         <div
           className="rounded-xl p-3 border flex items-center gap-2 text-sm font-bold"
-          style={{
-            backgroundColor: 'var(--success-soft)',
-            color: 'var(--success)',
-            borderColor: 'color-mix(in srgb, var(--success) 35%, transparent)',
-          }}
+          style={
+            isRefunded
+              ? {
+                  backgroundColor: 'var(--danger-soft)',
+                  color: 'var(--danger)',
+                  borderColor: 'color-mix(in srgb, var(--danger) 35%, transparent)',
+                }
+              : {
+                  backgroundColor: 'var(--success-soft)',
+                  color: 'var(--success)',
+                  borderColor: 'color-mix(in srgb, var(--success) 35%, transparent)',
+                }
+          }
         >
           <CheckCircle2 className="w-5 h-5 shrink-0" />
           <span>
-            تم تسجيل الفاتورة بنجاح بإجمالي {formatCurrency(sale.total, settings.currency)}
+            {isRefunded
+              ? `هذه الفاتورة مسترجعة وتمت إعادة الكميات للمخزون${sale.refundReason ? ` (${sale.refundReason})` : ''}`
+              : `تم تسجيل الفاتورة بنجاح بإجمالي ${formatCurrency(sale.total, sale.currency || settings.currency, sale.primaryDecimals ?? settings.primaryDecimals ?? 2)}`}
           </span>
         </div>
 
@@ -416,7 +518,47 @@ export const SaleReceiptModal: React.FC<SaleReceiptModalProps> = ({
           <ReceiptPaper settings={settings} sale={sale} />
         </div>
 
-        <div className="flex items-center gap-2">
+        {isOwner && !isRefunded && onRefundSale && confirmRefund && (
+          <div
+            className="rounded-xl p-3 border space-y-2.5"
+            style={{
+              backgroundColor: 'var(--danger-soft)',
+              borderColor: 'color-mix(in srgb, var(--danger) 40%, transparent)',
+            }}
+          >
+            <p className="text-xs font-bold" style={{ color: 'var(--danger)' }}>
+              سيتم إلغاء/استرجاع هذه الفاتورة وإعادة الكميات للمخزون وتعديل دين العميل إن كانت آجلة.
+            </p>
+            <input
+              type="text"
+              placeholder="سبب الاسترجاع (اختياري)"
+              value={refundReason}
+              onChange={(e) => setRefundReason(e.target.value)}
+              className="pos-input w-full rounded-lg px-3 py-1.5 text-xs font-semibold"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmRefund(false)}
+                className="btn-surface rounded-lg px-3 py-1.5 text-xs font-bold cursor-pointer"
+              >
+                تراجع
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onRefundSale(sale.id, refundReason.trim() || 'إرجاع فاتورة');
+                  onClose();
+                }}
+                className="btn-danger-soft rounded-lg px-3.5 py-1.5 text-xs font-extrabold cursor-pointer"
+              >
+                تأكيد الاسترجاع
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={onPrint}
@@ -425,12 +567,21 @@ export const SaleReceiptModal: React.FC<SaleReceiptModalProps> = ({
             <Printer className="w-4 h-4" />
             طباعة الفاتورة ({settings.template.toUpperCase()})
           </button>
+          {isOwner && !isRefunded && onRefundSale && !confirmRefund && (
+            <button
+              type="button"
+              onClick={() => setConfirmRefund(true)}
+              className="btn-danger-soft rounded-xl px-4 py-2.5 text-sm font-bold cursor-pointer"
+            >
+              استرجاع الفاتورة
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}
             className="btn-surface rounded-xl px-5 py-2.5 text-sm font-bold cursor-pointer"
           >
-            بيع جديد
+            إغلاق
           </button>
         </div>
       </div>

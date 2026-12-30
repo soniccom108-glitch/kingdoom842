@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   ScanBarcode,
@@ -13,7 +13,8 @@ import {
   Package,
 } from 'lucide-react';
 import type { CartItem, Customer, PaymentMode, Product } from '../types/pos';
-import { calculateCartTotals, filterProducts, formatCurrency, isCustomerOverLimit } from '../utils/posMath';
+import { calculateCartTotals, filterProducts, isCustomerOverLimit } from '../utils/posMath';
+import { convertCurrency, formatMoney, isDualCurrencyEnabled } from '../utils/currency';
 
 interface PosTabProps {
   products: Product[];
@@ -34,6 +35,11 @@ interface PosTabProps {
   onCheckout: () => void;
   onBarcodeSubmit: (code: string) => boolean;
   currency: string;
+  primaryDecimals?: number;
+  secondaryCurrency?: string;
+  secondaryDecimals?: number;
+  exchangeRate?: number;
+  showDualCurrency?: boolean;
   lastScannedBarcode: string | null;
 }
 
@@ -56,12 +62,19 @@ export const PosTab: React.FC<PosTabProps> = ({
   onCheckout,
   onBarcodeSubmit,
   currency,
+  primaryDecimals = 2,
+  secondaryCurrency,
+  secondaryDecimals = 0,
+  exchangeRate,
+  showDualCurrency,
   lastScannedBarcode,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('الكل');
   const [barcodeInput, setBarcodeInput] = useState('');
+  const [visibleLimit, setVisibleLimit] = useState(60);
   const searchRef = useRef<HTMLInputElement>(null);
+  const barcodeRef = useRef<HTMLInputElement>(null);
 
   const categories = useMemo(() => {
     const set = new Set<string>(['الكل']);
@@ -75,6 +88,15 @@ export const PosTab: React.FC<PosTabProps> = ({
     () => filterProducts(products, searchQuery, selectedCategory),
     [products, searchQuery, selectedCategory]
   );
+
+  const displayedProducts = useMemo(
+    () => filteredProducts.slice(0, visibleLimit),
+    [filteredProducts, visibleLimit]
+  );
+
+  useEffect(() => {
+    setVisibleLimit(60);
+  }, [searchQuery, selectedCategory]);
 
   const totals = useMemo(
     () => calculateCartTotals(cart, discount, paidAmount, paymentMode),
@@ -90,6 +112,28 @@ export const PosTab: React.FC<PosTabProps> = ({
 
   const canCheckout =
     totals.isPaymentSufficient && (paymentMode === 'cash' || Boolean(selectedCustomerId));
+
+  const checkoutStateRef = useRef({ canCheckout, onCheckout });
+  checkoutStateRef.current = { canCheckout, onCheckout };
+
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if (e.key === 'F2') {
+        e.preventDefault();
+        searchRef.current?.focus();
+      } else if (e.key === 'F4') {
+        e.preventDefault();
+        barcodeRef.current?.focus();
+      } else if (e.key === 'F9') {
+        if (checkoutStateRef.current.canCheckout) {
+          e.preventDefault();
+          checkoutStateRef.current.onCheckout();
+        }
+      }
+    };
+    window.addEventListener('keydown', onShortcut);
+    return () => window.removeEventListener('keydown', onShortcut);
+  }, []);
 
   const handleBarcodeForm = (e: React.FormEvent) => {
     e.preventDefault();
@@ -138,6 +182,7 @@ export const PosTab: React.FC<PosTabProps> = ({
                   style={{ color: 'var(--accent)' }}
                 />
                 <input
+                  ref={barcodeRef}
                   type="text"
                   value={barcodeInput}
                   onChange={(e) => setBarcodeInput(e.target.value)}
@@ -242,8 +287,9 @@ export const PosTab: React.FC<PosTabProps> = ({
             </p>
           </div>
         ) : (
+          <>
           <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3">
-            {filteredProducts.map((product) => {
+            {displayedProducts.map((product) => {
               const inCart = cart.find((i) => i.productId === product.id);
               const outOfStock = product.stock <= 0;
               const lowStock = product.stock > 0 && product.stock <= product.minStock;
@@ -316,7 +362,7 @@ export const PosTab: React.FC<PosTabProps> = ({
 
                   <div className="flex items-center justify-between pt-2 border-t" style={{ borderColor: 'var(--border-color)' }}>
                     <span className="text-base font-extrabold tabular-nums" style={{ color: 'var(--accent)' }}>
-                      {formatCurrency(product.price, currency)}
+                      {formatMoney(product.price, currency, primaryDecimals)}
                     </span>
                     <span
                       className="inline-flex items-center justify-center h-7 w-7 rounded-lg transition-colors"
@@ -332,6 +378,18 @@ export const PosTab: React.FC<PosTabProps> = ({
               );
             })}
           </div>
+          {filteredProducts.length > visibleLimit && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={() => setVisibleLimit((prev) => prev + 60)}
+                className="btn-surface rounded-xl px-5 py-2 text-xs font-bold cursor-pointer"
+              >
+                عرض المزيد ({filteredProducts.length - visibleLimit} متبقي)
+              </button>
+            </div>
+          )}
+          </>
         )}
       </div>
 
@@ -391,7 +449,7 @@ export const PosTab: React.FC<PosTabProps> = ({
                 <option value="">— اختر العميل —</option>
                 {customers.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name} (الدين: {formatCurrency(c.debt, currency)}
+                    {c.name} (الدين: {formatMoney(c.debt, currency, primaryDecimals)}
                     {isCustomerOverLimit(c) ? ' — متجاوز السقف!' : ''})
                   </option>
                 ))}
@@ -408,7 +466,7 @@ export const PosTab: React.FC<PosTabProps> = ({
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>
                     تنبيه: هذه الفاتورة ستتجاوز سقف ائتمان العميل (
-                    {formatCurrency(selectedCustomer.creditLimit, currency)})
+                    {formatMoney(selectedCustomer.creditLimit, currency, primaryDecimals)})
                   </span>
                 </div>
               )}
@@ -440,9 +498,9 @@ export const PosTab: React.FC<PosTabProps> = ({
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-bold truncate">{item.name}</div>
                     <div className="text-[11px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-                      {formatCurrency(item.price, currency)} × {item.qty} ={' '}
+                      {formatMoney(item.price, currency, primaryDecimals)} × {item.qty} ={' '}
                       <span className="font-bold" style={{ color: 'var(--text-primary)' }}>
-                        {formatCurrency(item.price * item.qty, currency)}
+                        {formatMoney(item.price * item.qty, currency, primaryDecimals)}
                       </span>
                     </div>
                   </div>
@@ -493,7 +551,7 @@ export const PosTab: React.FC<PosTabProps> = ({
             <div className="space-y-1.5 text-sm">
               <div className="flex justify-between">
                 <span style={{ color: 'var(--text-secondary)' }}>المجموع الفرعي</span>
-                <span className="font-bold tabular-nums">{formatCurrency(totals.subtotal, currency)}</span>
+                <span className="font-bold tabular-nums">{formatMoney(totals.subtotal, currency, primaryDecimals)}</span>
               </div>
 
               <div className="flex items-center justify-between gap-3">
@@ -506,7 +564,10 @@ export const PosTab: React.FC<PosTabProps> = ({
                   min={0}
                   step="0.25"
                   value={discount === 0 ? '' : discount}
-                  onChange={(e) => onChangeDiscount(Math.max(0, Number(e.target.value) || 0))}
+                  onChange={(e) => {
+                    const n = Number(e.target.value);
+                    onChangeDiscount(Number.isFinite(n) ? Math.min(1_000_000_000, Math.max(0, n)) : 0);
+                  }}
                   placeholder="0.00"
                   className="pos-input w-28 rounded-lg px-2.5 py-1 text-left text-sm font-bold tabular-nums"
                 />
@@ -518,9 +579,22 @@ export const PosTab: React.FC<PosTabProps> = ({
               >
                 <span>الإجمالي</span>
                 <span className="tabular-nums" style={{ color: 'var(--accent)' }}>
-                  {formatCurrency(totals.total, currency)}
+                  {formatMoney(totals.total, currency, primaryDecimals)}
                 </span>
               </div>
+
+              {isDualCurrencyEnabled({ showDualCurrency, secondaryCurrency, exchangeRate }) && (
+                <div className="flex justify-between items-center text-xs font-bold" style={{ color: 'var(--text-secondary)' }}>
+                  <span>المعادل ({secondaryCurrency})</span>
+                  <span className="tabular-nums" dir="ltr">
+                    {formatMoney(
+                      convertCurrency(totals.total, exchangeRate as number, secondaryDecimals),
+                      secondaryCurrency,
+                      secondaryDecimals
+                    )}
+                  </span>
+                </div>
+              )}
             </div>
 
             {paymentMode === 'cash' && (
@@ -535,8 +609,11 @@ export const PosTab: React.FC<PosTabProps> = ({
                     min={0}
                     step="0.5"
                     value={paidAmount === 0 ? '' : paidAmount}
-                    onChange={(e) => onChangePaidAmount(Math.max(0, Number(e.target.value) || 0))}
-                    placeholder={totals.total.toFixed(2)}
+                    onChange={(e) => {
+                      const n = Number(e.target.value);
+                      onChangePaidAmount(Number.isFinite(n) ? Math.min(1_000_000_000, Math.max(0, n)) : 0);
+                    }}
+                    placeholder={totals.total.toFixed(primaryDecimals)}
                     className="pos-input w-32 rounded-lg px-2.5 py-1.5 text-left text-sm font-extrabold tabular-nums"
                   />
                 </div>
@@ -580,7 +657,7 @@ export const PosTab: React.FC<PosTabProps> = ({
                 >
                   <span>الباقي للعميل</span>
                   <span className="text-base font-extrabold tabular-nums">
-                    {formatCurrency(totals.changeAmount, currency)}
+                    {formatMoney(totals.changeAmount, currency, primaryDecimals)}
                   </span>
                 </div>
               </div>

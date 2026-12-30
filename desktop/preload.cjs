@@ -9,4 +9,7 @@ contextBridge.exposeInMainWorld('desktopAPI', {
   listPrinters: () => ipcRenderer.invoke('pos:list-printers'),
   openDrawer: (options) => ipcRenderer.invoke('pos:open-drawer', options),
   printReceipt: (options) => ipcRenderer.invoke('pos:print-receipt', options),
+  createBackup: (label) => ipcRenderer.invoke('pos:create-backup', label),
+  listBackups: () => ipcRenderer.invoke('pos:list-backups'),
+  restoreBackup: (fileName) => ipcRenderer.invoke('pos:restore-backup', fileName),
 });

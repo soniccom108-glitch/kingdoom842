@@ -11,6 +11,7 @@ import {
   ChevronUp,
   Scissors,
   Inbox,
+  Coins,
 } from 'lucide-react';
 import type { PrinterMode, PrinterSettings, ReceiptSettings, ReceiptTemplate, SaleRecord } from '../types/pos';
 import type { DesktopPrinterInfo } from '../utils/storageBridge';
@@ -43,6 +44,7 @@ export const ReceiptTab: React.FC<ReceiptTabProps> = ({
 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
   const [printerOpen, setPrinterOpen] = useState(false);
+  const [currencyOpen, setCurrencyOpen] = useState(false);
   const [systemPrinters, setSystemPrinters] = useState<DesktopPrinterInfo[]>([]);
   const printer: PrinterSettings = settings.printer || DEFAULT_PRINTER;
 
@@ -335,6 +337,148 @@ export const ReceiptTab: React.FC<ReceiptTabProps> = ({
               استعادة الإعدادات الافتراضية
             </button>
           </div>
+        </div>
+
+        {/* Collapsible Dual Currency & Exchange Rate Card */}
+        <div className="pos-surface rounded-2xl overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setCurrencyOpen((v) => !v)}
+            aria-expanded={currencyOpen}
+            className="w-full flex items-center justify-between px-5 py-3.5 cursor-pointer hover:bg-[var(--bg-surface-hover)] transition-colors"
+          >
+            <span className="inline-flex items-center gap-2 font-extrabold text-sm">
+              <Coins className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+              العملات وسعر الصرف (العملة الأساسية والثانوية)
+            </span>
+            {currencyOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </button>
+
+          {currencyOpen && (
+            <div className="px-5 pb-5 pt-2 border-t space-y-3" style={{ borderColor: 'var(--border-color)' }}>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="rc-primary-cur" className="block text-xs font-bold mb-1">
+                    العملة الأساسية
+                  </label>
+                  <input
+                    id="rc-primary-cur"
+                    type="text"
+                    maxLength={12}
+                    value={settings.currency}
+                    onChange={(e) =>
+                      onChangeSettings({
+                        ...settings,
+                        currency: e.target.value.slice(0, 12),
+                      })
+                    }
+                    placeholder="USD / $ / SYP / TRY"
+                    className="pos-input w-full rounded-xl px-3 py-2 text-sm font-bold"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="rc-primary-dec" className="block text-xs font-bold mb-1">
+                    خانات عشرية (الأساسية)
+                  </label>
+                  <select
+                    id="rc-primary-dec"
+                    value={settings.primaryDecimals ?? 2}
+                    onChange={(e) =>
+                      onChangeSettings({ ...settings, primaryDecimals: Number(e.target.value) })
+                    }
+                    className="pos-input w-full rounded-xl px-3 py-2 text-sm font-bold"
+                  >
+                    <option value={0}>0 (بدون كسور)</option>
+                    <option value={2}>2 (مثال: 10.50)</option>
+                    <option value={3}>3 (مثال: 10.500)</option>
+                  </select>
+                </div>
+              </div>
+
+              <label
+                className="flex items-center justify-between gap-3 rounded-xl border p-2.5 cursor-pointer text-xs font-bold"
+                style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-color)' }}
+              >
+                <span>عرض عملة ثانوية ومعادلها على الفاتورة</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.showDualCurrency)}
+                  onChange={(e) =>
+                    onChangeSettings({ ...settings, showDualCurrency: e.target.checked })
+                  }
+                  className="h-4 w-4 accent-[var(--accent)] cursor-pointer"
+                />
+              </label>
+
+              {settings.showDualCurrency && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="rc-sec-cur" className="block text-xs font-bold mb-1">
+                        العملة الثانوية
+                      </label>
+                      <input
+                        id="rc-sec-cur"
+                        type="text"
+                        maxLength={12}
+                        value={settings.secondaryCurrency || ''}
+                        onChange={(e) =>
+                          onChangeSettings({
+                            ...settings,
+                            secondaryCurrency: e.target.value.slice(0, 12),
+                          })
+                        }
+                        placeholder="ل.س / TRY / SAR"
+                        className="pos-input w-full rounded-xl px-3 py-2 text-sm font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rc-sec-dec" className="block text-xs font-bold mb-1">
+                        خانات عشرية (الثانوية)
+                      </label>
+                      <select
+                        id="rc-sec-dec"
+                        value={settings.secondaryDecimals ?? 0}
+                        onChange={(e) =>
+                          onChangeSettings({ ...settings, secondaryDecimals: Number(e.target.value) })
+                        }
+                        className="pos-input w-full rounded-xl px-3 py-2 text-sm font-bold"
+                      >
+                        <option value={0}>0 (مثال: 150000)</option>
+                        <option value={2}>2 (مثال: 350.50)</option>
+                        <option value={3}>3 (مثال: 12.500)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div>
+                    <label htmlFor="rc-ex-rate" className="block text-xs font-bold mb-1">
+                      سعر الصرف (1 {settings.currency || 'أساسية'} = كم {settings.secondaryCurrency || 'ثانوية'})
+                    </label>
+                    <input
+                      id="rc-ex-rate"
+                      type="number"
+                      min="0.0001"
+                      step="any"
+                      dir="ltr"
+                      value={settings.exchangeRate ?? ''}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        onChangeSettings({
+                          ...settings,
+                          exchangeRate: Number.isFinite(val) && val > 0 ? val : undefined,
+                        });
+                      }}
+                      placeholder="15000"
+                      className="pos-input w-full rounded-xl px-3 py-2 text-sm font-extrabold tabular-nums"
+                    />
+                  </div>
+                  <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                    يُحفظ سعر الصرف مع كل فاتورة لحظة إصدارها، ولا تتأثر الفواتير السابقة عند تغيير السعر لاحقاً.
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Collapsible Thermal Printer & Cash Drawer Card */}

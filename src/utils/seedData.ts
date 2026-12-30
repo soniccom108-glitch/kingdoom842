@@ -393,6 +393,11 @@ export function createSeedState(deviceId = generateBrowserDeviceId()): PosAppSta
       showQr: true,
       taxNumber: '310456789000003',
       currency: '$',
+      primaryDecimals: 2,
+      secondaryCurrency: '',
+      secondaryDecimals: 0,
+      exchangeRate: 1,
+      showDualCurrency: false,
       printer: {
         mode: 'spooler',
         printerName: '',

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, nativeImage, shell } = require('electron');
 const { execFileSync } = require('child_process');
 const http = require('http');
 const path = require('path');
@@ -42,6 +42,12 @@ const PUBLIC_KEY_FILE = path.join(__dirname, 'license-public.pem');
 // In-memory session signing secret (per app launch)
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const loginThrottle = createLoginThrottle();
+let authLockChain = Promise.resolve();
+function withAuthLock(fn) {
+  const next = authLockChain.then(fn, fn);
+  authLockChain = next.then(() => undefined, () => undefined);
+  return next;
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -64,6 +70,59 @@ const MIME_TYPES = {
 let db = null;
 let cachedDeviceId = null;
 let embeddedServer = null;
+let shutdownCompleted = false;
+
+function safeLogError(label, err) {
+  const message = err instanceof Error ? err.message : String(err || 'unknown error');
+  console.error(`[MamlakatPOS] ${label}: ${message}`);
+}
+
+process.on('uncaughtException', (err) => {
+  safeLogError('Uncaught exception', err);
+});
+process.on('unhandledRejection', (reason) => {
+  safeLogError('Unhandled rejection', reason);
+});
+
+function getLatestBackupAgeMs() {
+  if (!db) return Infinity;
+  const backups = db.listBackups();
+  if (!backups.length) return Infinity;
+  try {
+    const stat = fs.statSync(path.join(db.backupDir, backups[0]));
+    return Math.max(0, Date.now() - stat.mtimeMs);
+  } catch {
+    return Infinity;
+  }
+}
+
+function runSafeAutoBackup(label, minAgeMs) {
+  if (!db) return;
+  try {
+    if (minAgeMs > 0 && getLatestBackupAgeMs() < minAgeMs) return;
+    db.createBackup(label, { skipIfEmpty: true });
+  } catch (err) {
+    safeLogError(`Auto backup (${label}) failed`, err);
+  }
+}
+
+function performGracefulShutdown() {
+  if (shutdownCompleted) return;
+  shutdownCompleted = true;
+  if (embeddedServer) {
+    try {
+      embeddedServer.close();
+    } catch {
+      // ignore close errors
+    }
+    embeddedServer = null;
+  }
+  if (db) {
+    runSafeAutoBackup('auto-exit', 10 * 60 * 1000);
+    db.close();
+    db = null;
+  }
+}
 
 function safeExec(command, args) {
   try {
@@ -155,8 +214,8 @@ function readBuildConfig() {
   return { supportWhatsapp, licenseServerUrl, licensePublicKey };
 }
 
-function signToken(role, userId, sub, ttlSeconds = 60 * 60 * 12) {
-  const payload = { role, userId, sub, exp: Math.floor(Date.now() / 1000) + ttlSeconds };
+function signToken(role, userId, sub, ttlSeconds = 60 * 60 * 12, tokenVersion = 1) {
+  const payload = { role, userId, sub, exp: Math.floor(Date.now() / 1000) + ttlSeconds, tv: tokenVersion };
   const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
   return `${body}.${sig}`;
@@ -193,6 +252,8 @@ function resolveSessionUser(req) {
   const store = db.loadAuthStore();
   if (payload.userId === 'legacy-owner') {
     if (!store.ownerPassword) return null;
+    const currentTv = store.ownerTokenVersion || 1;
+    if (payload.tv !== undefined && payload.tv !== currentTv) return null;
     return {
       isLegacyOwner: true,
       user: {
@@ -209,6 +270,8 @@ function resolveSessionUser(req) {
   }
   const found = (store.users || []).find((u) => u.id === payload.userId);
   if (!found || found.active === false) return null;
+  const currentTv = found.tokenVersion || 1;
+  if (payload.tv !== undefined && payload.tv !== currentTv) return null;
   return { isLegacyOwner: false, user: sanitizeUser(found) };
 }
 
@@ -217,6 +280,8 @@ function sendJson(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'no-store',
   });
   res.end(body);
 }
@@ -307,36 +372,39 @@ async function handleApiRequest(req, res, parsedUrl) {
     }
   }
 
-  // Register account (email and/or username + password)
+  // Register account (email and/or username + password) — serialized via mutex to prevent dual-owner races
   if (method === 'POST' && pathname === '/api/auth/register') {
-    const store = db.loadAuthStore();
-    const users = Array.isArray(store.users) ? store.users : [];
-    const profile = validateProfileFields(
-      { displayName: body.displayName, email: body.email, username: body.username },
-      users
-    );
-    if (!profile.ok) return sendJson(res, 400, { error: profile.error });
-    const pw = validatePasswordPair(body.password, body.confirmPassword, 4);
-    if (!pw.ok) return sendJson(res, 400, { error: pw.error });
+    return withAuthLock(() => {
+      const store = db.loadAuthStore();
+      const users = Array.isArray(store.users) ? store.users : [];
+      const profile = validateProfileFields(
+        { displayName: body.displayName, email: body.email, username: body.username },
+        users
+      );
+      if (!profile.ok) return sendJson(res, 400, { error: profile.error });
+      const pw = validatePasswordPair(body.password, body.confirmPassword, 4);
+      if (!pw.ok) return sendJson(res, 400, { error: pw.error });
 
-    const hasExistingOwner = countActiveOwners(users) > 0 || Boolean(store.ownerPassword);
-    const nowIso = new Date().toISOString();
-    const newUser = {
-      id: `usr_${crypto.randomBytes(6).toString('hex')}`,
-      displayName: profile.displayName,
-      username: profile.username,
-      email: profile.email,
-      password: hashPassword(pw.password),
-      role: hasExistingOwner ? 'cashier' : 'owner',
-      active: true,
-      createdAt: nowIso,
-      lastLoginAt: nowIso,
-    };
-    users.push(newUser);
-    store.users = users;
-    db.saveAuthStore(store);
-    const safe = sanitizeUser(newUser);
-    return sendJson(res, 201, { token: signToken(safe.role, safe.id, safe.username || safe.email), user: safe });
+      const hasExistingOwner = countActiveOwners(users) > 0 || Boolean(store.ownerPassword);
+      const nowIso = new Date().toISOString();
+      const newUser = {
+        id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+        displayName: profile.displayName,
+        username: profile.username,
+        email: profile.email,
+        password: hashPassword(pw.password),
+        role: hasExistingOwner ? 'cashier' : 'owner',
+        active: true,
+        createdAt: nowIso,
+        lastLoginAt: nowIso,
+        tokenVersion: 1,
+      };
+      users.push(newUser);
+      store.users = users;
+      db.saveAuthStore(store);
+      const safe = sanitizeUser(newUser);
+      return sendJson(res, 201, { token: signToken(safe.role, safe.id, safe.username || safe.email, 60 * 60 * 12, 1), user: safe });
+    });
   }
 
   // Login by email or username + password
@@ -369,7 +437,10 @@ async function handleApiRequest(req, res, parsedUrl) {
       store.users = users;
       db.saveAuthStore(store);
       const safe = sanitizeUser(user);
-      return sendJson(res, 200, { token: signToken(safe.role, safe.id, safe.username || safe.email), user: safe });
+      return sendJson(res, 200, {
+        token: signToken(safe.role, safe.id, safe.username || safe.email, 60 * 60 * 12, user.tokenVersion || 1),
+        user: safe,
+      });
     }
 
     const lowered = rawId.toLowerCase();
@@ -380,7 +451,7 @@ async function handleApiRequest(req, res, parsedUrl) {
     ) {
       loginThrottle.clear(rawId);
       return sendJson(res, 200, {
-        token: signToken('owner', 'legacy-owner', 'owner'),
+        token: signToken('owner', 'legacy-owner', 'owner', 60 * 60 * 12, store.ownerTokenVersion || 1),
         user: {
           id: 'legacy-owner',
           displayName: 'مالك المحل',
@@ -423,13 +494,17 @@ async function handleApiRequest(req, res, parsedUrl) {
         active: true,
         createdAt: nowIso,
         lastLoginAt: nowIso,
+        tokenVersion: 1,
       };
       users.push(upgraded);
       store.users = users;
       store.ownerPassword = null;
       db.saveAuthStore(store);
       const safe = sanitizeUser(upgraded);
-      return sendJson(res, 200, { token: signToken('owner', safe.id, safe.username || safe.email), user: safe });
+      return sendJson(res, 200, {
+        token: signToken('owner', safe.id, safe.username || safe.email, 60 * 60 * 12, upgraded.tokenVersion),
+        user: safe,
+      });
     }
 
     const user = users.find((u) => u.id === auth.user.id);
@@ -465,8 +540,12 @@ async function handleApiRequest(req, res, parsedUrl) {
         return sendJson(res, 401, { error: 'كلمة المرور الحالية غير صحيحة' });
       }
       store.ownerPassword = hashPassword(pw.password);
+      store.ownerTokenVersion = (store.ownerTokenVersion || 1) + 1;
       db.saveAuthStore(store);
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, {
+        ok: true,
+        token: signToken('owner', 'legacy-owner', 'owner', 60 * 60 * 12, store.ownerTokenVersion),
+      });
     }
     const users = Array.isArray(store.users) ? store.users : [];
     const user = users.find((u) => u.id === auth.user.id);
@@ -474,9 +553,14 @@ async function handleApiRequest(req, res, parsedUrl) {
       return sendJson(res, 401, { error: 'كلمة المرور الحالية غير صحيحة' });
     }
     user.password = hashPassword(pw.password);
+    user.tokenVersion = (user.tokenVersion || 1) + 1;
     store.users = users;
     db.saveAuthStore(store);
-    return sendJson(res, 200, { ok: true });
+    const safe = sanitizeUser(user);
+    return sendJson(res, 200, {
+      ok: true,
+      token: signToken(safe.role, safe.id, safe.username || safe.email, 60 * 60 * 12, user.tokenVersion),
+    });
   }
 
   // Staff Management (Owner only)
@@ -504,6 +588,7 @@ async function handleApiRequest(req, res, parsedUrl) {
       active: true,
       createdAt: new Date().toISOString(),
       lastLoginAt: null,
+      tokenVersion: 1,
     };
     users.push(user);
     store.users = users;
@@ -545,10 +630,18 @@ async function handleApiRequest(req, res, parsedUrl) {
     ) {
       return sendJson(res, 400, { error: 'لا يمكن تعطيل أو خفض صلاحية آخر مالك محل فعّال' });
     }
+    let bumpTokenVersion = false;
     if (typeof body.newPassword === 'string' && body.newPassword.length > 0) {
       const pw = validatePasswordPair(body.newPassword, body.newPassword, 4);
       if (!pw.ok) return sendJson(res, 400, { error: pw.error });
       user.password = hashPassword(pw.password);
+      bumpTokenVersion = true;
+    }
+    if (nextActive === false || nextRole !== user.role) {
+      bumpTokenVersion = true;
+    }
+    if (bumpTokenVersion) {
+      user.tokenVersion = (user.tokenVersion || 1) + 1;
     }
     user.displayName = profile.displayName;
     user.email = profile.email;
@@ -585,13 +678,21 @@ async function handleApiRequest(req, res, parsedUrl) {
     return sendJson(res, 200, { ok: true });
   }
 
-  // Legacy owner password login compatibility
+  // Legacy owner password login compatibility (rate-limited)
   if (method === 'POST' && pathname === '/api/auth/owner/login') {
+    const throttleKey = '__legacy_owner__';
+    const throttleCheck = loginThrottle.check(throttleKey);
+    if (!throttleCheck.allowed) {
+      return sendJson(res, 429, {
+        error: `تم إيقاف المحاولات مؤقتاً لكثرة الأخطاء. أعد المحاولة بعد ${throttleCheck.waitSec} ثانية`,
+      });
+    }
     const password = typeof body.password === 'string' ? body.password : '';
     const store = db.loadAuthStore();
     if (store.ownerPassword && verifyPassword(password, store.ownerPassword)) {
+      loginThrottle.clear(throttleKey);
       return sendJson(res, 200, {
-        token: signToken('owner', 'legacy-owner', 'owner'),
+        token: signToken('owner', 'legacy-owner', 'owner', 60 * 60 * 12, store.ownerTokenVersion || 1),
         user: {
           id: 'legacy-owner',
           displayName: 'مالك المحل',
@@ -608,9 +709,14 @@ async function handleApiRequest(req, res, parsedUrl) {
       (u) => u.role === 'owner' && u.active !== false && verifyPassword(password, u.password)
     );
     if (ownerUser) {
+      loginThrottle.clear(throttleKey);
       const safe = sanitizeUser(ownerUser);
-      return sendJson(res, 200, { token: signToken('owner', safe.id, safe.username || safe.email), user: safe });
+      return sendJson(res, 200, {
+        token: signToken('owner', safe.id, safe.username || safe.email, 60 * 60 * 12, ownerUser.tokenVersion || 1),
+        user: safe,
+      });
     }
+    loginThrottle.recordFailure(throttleKey);
     return sendJson(res, 401, { error: 'كلمة المرور غير صحيحة' });
   }
 
@@ -764,11 +870,40 @@ function serveStaticFile(req, res, pathname) {
   res.end('Not Found');
 }
 
+function isLoopbackHost(hostHeader) {
+  if (!hostHeader || typeof hostHeader !== 'string') return false;
+  const host = hostHeader.split(':')[0].trim().toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost';
+}
+
+function isAllowedOrigin(originHeader, serverPort) {
+  if (!originHeader) return true; // Non-browser / Electron internal
+  try {
+    const parsed = new URL(originHeader);
+    return (
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+      Number(parsed.port) === serverPort
+    );
+  } catch {
+    return false;
+  }
+}
+
 function startEmbeddedServer() {
   return new Promise((resolve, reject) => {
+    let boundPort = 0;
     const server = http.createServer((req, res) => {
+      // Block DNS rebinding & cross-origin CSRF against loopback server
+      if (!isLoopbackHost(req.headers.host)) {
+        sendJson(res, 403, { error: 'Forbidden host' });
+        return;
+      }
       const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
       if (parsedUrl.pathname.startsWith('/api/')) {
+        if (req.method !== 'GET' && !isAllowedOrigin(req.headers.origin, boundPort)) {
+          sendJson(res, 403, { error: 'Forbidden origin' });
+          return;
+        }
         handleApiRequest(req, res, parsedUrl).catch(() => {
           sendJson(res, 500, { error: 'Internal server error' });
         });
@@ -779,18 +914,34 @@ function startEmbeddedServer() {
     server.on('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
+      boundPort = addr.port;
       resolve({ server, url: `http://127.0.0.1:${addr.port}` });
     });
   });
 }
 
-// IPC bridges
+// IPC bridges (strictly validated)
 ipcMain.handle('pos:get-device-id', () => getHardwareDeviceId());
 ipcMain.handle('pos:get-db-path', () => (db ? db.getDbPath() : ''));
 ipcMain.handle('pos:load-state', () => (db ? db.loadState() : null));
 ipcMain.handle('pos:save-state', (_event, state) => {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) {
+    throw new Error('بيانات الحفظ غير صالحة');
+  }
   if (db) db.saveState(state);
   return true;
+});
+ipcMain.handle('pos:create-backup', (_event, label) => {
+  if (!db) throw new Error('قاعدة البيانات غير جاهزة');
+  return db.createBackup(typeof label === 'string' ? label : 'manual');
+});
+ipcMain.handle('pos:list-backups', () => (db ? db.listBackups() : []));
+ipcMain.handle('pos:restore-backup', (_event, fileName) => {
+  if (!db) throw new Error('قاعدة البيانات غير جاهزة');
+  if (typeof fileName !== 'string' || !fileName.trim()) {
+    throw new Error('اسم ملف النسخة الاحتياطية غير صالح');
+  }
+  return db.restoreBackup(fileName.trim());
 });
 
 ipcMain.handle('pos:list-printers', async (event) => {
@@ -834,10 +985,14 @@ ipcMain.handle('pos:print-receipt', async (event, options) => {
 
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win) return false;
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const template = (options && options.template) || settings.template || '80mm';
+    const itemCount = sale && Array.isArray(sale.items) ? sale.items.length : 4;
     const pageWidthMicrons = template === '58mm' ? 58000 : template === '80mm' ? 80000 : 210000;
-    const pageHeightMicrons = template === 'a4' ? 297000 : 200000;
+    const pageHeightMicrons =
+      template === 'a4'
+        ? 297000
+        : Math.min(1500000, Math.max(180000, 120000 + itemCount * 16000));
     const printOpts = {
       silent: mode === 'silent',
       printBackground: true,
@@ -846,12 +1001,23 @@ ipcMain.handle('pos:print-receipt', async (event, options) => {
     if (options && options.printerName) {
       printOpts.deviceName = String(options.printerName);
     }
-    win.webContents.print(printOpts, (success) => resolve(success));
+    win.webContents.print(printOpts, (success, failureReason) => {
+      if (success) resolve(true);
+      else reject(new Error(failureReason ? `فشلت الطباعة: ${failureReason}` : 'تم إلغاء الطباعة أو تعذر الاتصال بالطابعة'));
+    });
   });
 });
 
 async function createWindow() {
   db = await new PosSqliteDatabase(APPDATA_DIR).init();
+  if (db.recoveredFromCorruption) {
+    console.warn(
+      `[MamlakatPOS] Recovered database from backup after detecting corruption. Quarantined file: ${db.quarantinedFile || 'n/a'}`
+    );
+  } else {
+    // Automatic daily backup on launch when database is initialized
+    runSafeAutoBackup('auto-startup', 24 * 60 * 60 * 1000);
+  }
 
   const icoPath = path.join(__dirname, 'icon.ico');
   const pngPath = path.join(__dirname, 'icon.png');
@@ -885,13 +1051,60 @@ async function createWindow() {
     mainWindow.setIcon(appIcon);
   }
 
-  if (process.env.POS_DEV_URL) {
-    await mainWindow.loadURL(process.env.POS_DEV_URL);
-  } else {
-    const started = await startEmbeddedServer();
-    embeddedServer = started.server;
-    await mainWindow.loadURL(started.url);
-  }
+  const targetUrl = process.env.POS_DEV_URL
+    ? process.env.POS_DEV_URL
+    : await (async () => {
+        const started = await startEmbeddedServer();
+        embeddedServer = started.server;
+        return started.url;
+      })();
+
+  const allowedOrigin = new URL(targetUrl).origin;
+
+  // Lock down arbitrary navigation and popups; allow WhatsApp externally and sandboxed Firebase Google Auth popups
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' && parsed.hostname === 'wa.me') {
+        shell.openExternal(parsed.toString());
+        return { action: 'deny' };
+      }
+      const isAllowedAuthPopup =
+        parsed.protocol === 'https:' &&
+        (parsed.hostname === 'accounts.google.com' ||
+          parsed.hostname.endsWith('.firebaseapp.com') ||
+          parsed.hostname.endsWith('.web.app'));
+      if (isAllowedAuthPopup) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            autoHideMenuBar: true,
+            webPreferences: {
+              contextIsolation: true,
+              nodeIntegration: false,
+              sandbox: true,
+            },
+          },
+        };
+      }
+    } catch {
+      // ignore invalid URLs
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    try {
+      const parsed = new URL(url);
+      // Allow Firebase Google Auth popups/redirects on google/firebase domains only when needed
+      if (parsed.origin === allowedOrigin) return;
+      event.preventDefault();
+    } catch {
+      event.preventDefault();
+    }
+  });
+
+  await mainWindow.loadURL(targetUrl);
 }
 
 app.whenReady().then(() => {
@@ -901,10 +1114,11 @@ app.whenReady().then(() => {
   });
 });
 
+app.on('before-quit', () => {
+  performGracefulShutdown();
+});
+
 app.on('window-all-closed', () => {
-  if (embeddedServer) {
-    embeddedServer.close();
-    embeddedServer = null;
-  }
+  performGracefulShutdown();
   if (process.platform !== 'darwin') app.quit();
 });

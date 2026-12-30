@@ -15,10 +15,12 @@ import type {
 import {
   calculateCartTotals,
   calculateShiftReconciliation,
-  computeSalesKpis,
+  computeShiftWindowSales,
+  findProductsByBarcode,
   parseProductsCsv,
   productsToCsv,
   roundMoney,
+  sanitizeRestoredState,
 } from './utils/posMath';
 import { BarcodeWedgeDetector } from './utils/barcodeScanner';
 import {
@@ -28,6 +30,7 @@ import {
   type User as FirebaseUser,
 } from 'firebase/auth';
 import {
+  flushServerSync,
   loadInitialPosState,
   savePosStateLocal,
   scheduleServerSync,
@@ -35,10 +38,12 @@ import {
 import { auth, googleProvider, isOfflineError, isQuotaExceededError } from './utils/firebaseClient';
 import {
   clearCloudSyncCache,
+  mergeLocalAndCloudState,
   pullStoreFromCloud,
   pushStoreToCloud,
   type CloudSyncStatus,
 } from './utils/cloudSync';
+import { buildSaleCurrencySnapshot } from './utils/currency';
 import { Header } from './components/Header';
 import { PosTab } from './components/PosTab';
 import { InventoryTab } from './components/InventoryTab';
@@ -93,7 +98,9 @@ export default function App() {
   const initialCloudSyncDoneRef = useRef<string | null>(null);
   const skipNextAutoPushRef = useRef(false);
   const cloudPushTimerRef = useRef<number | null>(null);
+  const checkoutUnlockTimerRef = useRef<number | null>(null);
   const latestStateRef = useRef<PosAppState | null>(null);
+  const isCheckingOutRef = useRef(false);
 
   const [license, setLicense] = useState<LicenseStatus>({
     status: 'trial',
@@ -129,6 +136,22 @@ export default function App() {
     setToast({ id: Date.now(), text, type });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  // Cleanup pending timers and flush server backup on unload/unmount
+  useEffect(() => {
+    const handleUnload = () => {
+      flushServerSync();
+    };
+    window.addEventListener('beforeunload', handleUnload);
+    window.addEventListener('pagehide', handleUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleUnload);
+      window.removeEventListener('pagehide', handleUnload);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (checkoutUnlockTimerRef.current) window.clearTimeout(checkoutUnlockTimerRef.current);
+      if (cloudPushTimerRef.current !== null) window.clearTimeout(cloudPushTimerRef.current);
+    };
   }, []);
 
   // Load initial state + server auth/license status
@@ -182,7 +205,10 @@ export default function App() {
     if (!state) return;
     latestStateRef.current = state;
     document.documentElement.setAttribute('data-theme', state.theme);
-    savePosStateLocal(state);
+    const saveRes = savePosStateLocal(state, (errMsg) => notify(errMsg, 'error'));
+    if (!saveRes.ok && saveRes.error) {
+      notify(saveRes.error, 'error');
+    }
     scheduleServerSync(state);
 
     if (!cloudUser || initialCloudSyncDoneRef.current !== cloudUser.uid) {
@@ -202,9 +228,37 @@ export default function App() {
       setCloudStatus('syncing');
       setCloudError(null);
       pushStoreToCloud(uid, snapshot)
-        .then(() => {
+        .then((res) => {
           setCloudStatus('synced');
           setLastSyncedAt(new Date().toISOString());
+          const confirmed = res.deletedConfirmed;
+          if (
+            confirmed &&
+            ((confirmed.products?.length ?? 0) > 0 ||
+              (confirmed.customers?.length ?? 0) > 0 ||
+              (confirmed.sales?.length ?? 0) > 0 ||
+              (confirmed.shifts?.length ?? 0) > 0)
+          ) {
+            skipNextAutoPushRef.current = true;
+            setState((prev) => {
+              if (!prev || !prev.pendingDeletes) return prev;
+              const filterOut = (arr?: string[], done?: string[]) => {
+                if (!arr || !done || done.length === 0) return arr;
+                const doneSet = new Set(done);
+                const next = arr.filter((id) => !doneSet.has(id));
+                return next.length > 0 ? next : undefined;
+              };
+              return {
+                ...prev,
+                pendingDeletes: {
+                  products: filterOut(prev.pendingDeletes.products, confirmed.products),
+                  customers: filterOut(prev.pendingDeletes.customers, confirmed.customers),
+                  sales: filterOut(prev.pendingDeletes.sales, confirmed.sales),
+                  shifts: filterOut(prev.pendingDeletes.shifts, confirmed.shifts),
+                },
+              };
+            });
+          }
         })
         .catch((err) => {
           if (isOfflineError(err)) {
@@ -224,7 +278,7 @@ export default function App() {
         window.clearTimeout(cloudPushTimerRef.current);
       }
     };
-  }, [state, cloudUser]);
+  }, [state, cloudUser, notify]);
 
   // Listen to Firebase Google Auth state for Cloud Sync
   useEffect(() => {
@@ -241,35 +295,56 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  // Automatically pull cloud data when signing into Google (or initialize cloud backup if empty)
+  // Conflict-safe merge when pulling cloud state (never wipes newer local records or offline changes)
   const applyCloudPartialState = useCallback(
     (partial: NonNullable<Awaited<ReturnType<typeof pullStoreFromCloud>>['partialState']>) => {
       skipNextAutoPushRef.current = true;
       setState((prev) => {
         if (!prev) return prev;
-        return {
-          ...prev,
-          products: partial.products,
-          customers: partial.customers,
-          sales: partial.sales,
-          shifts: partial.shifts,
-          nextInvoiceNumber: partial.nextInvoiceNumber,
-          receiptSettings: {
-            ...prev.receiptSettings,
-            shopName: partial.receiptMeta.shopName,
-            phone: partial.receiptMeta.phone,
-            address: partial.receiptMeta.address,
-            footerNote: partial.receiptMeta.footerNote,
-            taxNumber: partial.receiptMeta.taxNumber,
-            currency: partial.receiptMeta.currency,
-            template: partial.receiptMeta.template,
-            showQr: partial.receiptMeta.showQr,
-          },
-        };
+        return mergeLocalAndCloudState(prev, partial);
       });
     },
     []
   );
+
+  // Automatic reconnect synchronization when coming back online
+  useEffect(() => {
+    const handleOnline = () => {
+      if (!cloudUser || !latestStateRef.current) return;
+      const uid = cloudUser.uid;
+      setCloudStatus('syncing');
+      setCloudError(null);
+      pullStoreFromCloud(uid)
+        .then(async (res) => {
+          const current = latestStateRef.current;
+          if (!current) return;
+          const merged =
+            res.exists && res.partialState
+              ? mergeLocalAndCloudState(current, res.partialState)
+              : current;
+          if (res.exists && res.partialState) {
+            skipNextAutoPushRef.current = true;
+            setState(merged);
+          }
+          await pushStoreToCloud(uid, merged);
+          setCloudStatus('synced');
+          setLastSyncedAt(new Date().toISOString());
+        })
+        .catch((err) => {
+          if (isOfflineError(err)) setCloudStatus('offline');
+          else setCloudStatus('error');
+        });
+    };
+    const handleOffline = () => {
+      if (cloudUser) setCloudStatus('offline');
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [cloudUser]);
 
   const hasState = Boolean(state);
   useEffect(() => {
@@ -450,16 +525,19 @@ export default function App() {
     (rawCode: string): boolean => {
       if (!state) return false;
       const code = rawCode.trim();
-      const found = state.products.find(
-        (p) => p.barcode.toLowerCase() === code.toLowerCase()
-      );
+      const matches = findProductsByBarcode(state.products, code);
       setLastScannedBarcode(code);
-      if (!found) {
+      if (matches.length === 0) {
         notify(`لم يتم العثور على صنف بالباركود: ${code}`, 'error');
         return false;
       }
-      handleAddToCart(found);
-      notify(`تمت إضافة: ${found.name}`, 'success');
+      if (matches.length > 1) {
+        const names = matches.slice(0, 2).map((p) => p.name).join(' / ');
+        notify(`تنبيه: الباركود ${code} مكرر لأكثر من صنف (${names}). يرجى تعديل الباركود من المخزون`, 'error');
+        return false;
+      }
+      handleAddToCart(matches[0]);
+      notify(`تمت إضافة: ${matches[0].name}`, 'success');
       return true;
     },
     [state, handleAddToCart, notify]
@@ -488,8 +566,13 @@ export default function App() {
         barcodeHandlerRef.current(scanned);
       }
     };
+    const onBlur = () => detector.reset();
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', onBlur);
+    };
   }, [activeTab, accountModalOpen, productModalOpen, customerModalOpen, paymentCustomer, shiftModalOpen, receiptPreviewSale]);
 
   // Cart updates
@@ -521,104 +604,279 @@ export default function App() {
     setPaidAmount(0);
   };
 
-  // Checkout
+  // Checkout (re-entrancy locked, atomically validated, synchronously persisted, dual-currency snapshot)
   const handleCheckout = () => {
-    if (!state || cart.length === 0) return;
-    const totals = calculateCartTotals(cart, discount, paidAmount, paymentMode);
-    if (!totals.isPaymentSufficient) {
-      notify('المبلغ المدفوع أقل من إجمالي الفاتورة', 'error');
-      return;
-    }
-    if (paymentMode === 'credit' && !selectedCustomerId) {
-      notify('يرجى اختيار العميل للبيع الآجل', 'error');
-      return;
-    }
+    if (isCheckingOutRef.current) return;
+    const currentState = latestStateRef.current || state;
+    if (!currentState || cart.length === 0) return;
 
-    const customer = paymentMode === 'credit'
-      ? state.customers.find((c) => c.id === selectedCustomerId)
-      : undefined;
+    isCheckingOutRef.current = true;
+    try {
+      // Validate cart items against current inventory state right before committing
+      const validLines: CartItem[] = [];
+      for (const line of cart) {
+        if (!Number.isFinite(line.qty) || line.qty <= 0) {
+          notify('توجد كمية غير صالحة في السلة', 'error');
+          return;
+        }
+        const liveProduct = currentState.products.find((p) => p.id === line.productId);
+        if (!liveProduct) {
+          notify(`الصنف "${line.name}" لم يعد موجوداً في المخزون`, 'error');
+          return;
+        }
+        if (liveProduct.stock < line.qty) {
+          notify(
+            `الكمية المتاحة من "${liveProduct.name}" هي ${liveProduct.stock} فقط`,
+            'error'
+          );
+          return;
+        }
+        validLines.push({
+          ...line,
+          name: liveProduct.name,
+          price: liveProduct.price,
+          cost: liveProduct.cost,
+          unit: liveProduct.unit,
+          qty: Math.floor(line.qty),
+        });
+      }
 
-    const saleRecord: SaleRecord = {
-      id: `s-${Date.now()}`,
-      invoiceNumber: state.nextInvoiceNumber,
-      createdAt: new Date().toISOString(),
-      paymentMode,
-      customerId: customer?.id,
-      customerName: customer?.name,
-      items: cart.map((i) => ({
-        productId: i.productId,
-        name: i.name,
-        qty: i.qty,
-        price: i.price,
-        cost: i.cost,
-        lineTotal: roundMoney(i.price * i.qty),
-        lineProfit: roundMoney((i.price - i.cost) * i.qty),
-      })),
-      subtotal: totals.subtotal,
-      discount: totals.discount,
-      total: totals.total,
-      totalCost: totals.totalCost,
-      netProfit: totals.netProfit,
-      paidAmount: paymentMode === 'cash' ? roundMoney(paidAmount) : 0,
-      changeAmount: paymentMode === 'cash' ? totals.changeAmount : 0,
-      cashierRole: role,
-    };
+      const totals = calculateCartTotals(validLines, discount, paidAmount, paymentMode);
+      if (!totals.isPaymentSufficient) {
+        notify('المبلغ المدفوع أقل من إجمالي الفاتورة', 'error');
+        return;
+      }
 
-    setState((prev) => {
-      if (!prev) return prev;
-      const updatedProducts = prev.products.map((p) => {
-        const line = cart.find((c) => c.productId === p.id);
-        return line ? { ...p, stock: Math.max(0, p.stock - line.qty) } : p;
+      let customer: Customer | undefined;
+      if (paymentMode === 'credit') {
+        if (!selectedCustomerId) {
+          notify('يرجى اختيار العميل للبيع الآجل', 'error');
+          return;
+        }
+        customer = currentState.customers.find((c) => c.id === selectedCustomerId);
+        if (!customer) {
+          notify('العميل المختار غير موجود، يرجى تحديث القائمة', 'error');
+          return;
+        }
+      }
+
+      const maxExistingInv = currentState.sales.reduce(
+        (max, s) => Math.max(max, Number(s.invoiceNumber) || 0),
+        0
+      );
+      const nextInv = Math.max(currentState.nextInvoiceNumber || 1, maxExistingInv + 1);
+      const nowIso = new Date().toISOString();
+      const paidFinal = paymentMode === 'cash' ? roundMoney(paidAmount) : 0;
+      const changeFinal = paymentMode === 'cash' ? totals.changeAmount : 0;
+
+      const currencySnapshot = buildSaleCurrencySnapshot(
+        {
+          subtotal: totals.subtotal,
+          discount: totals.discount,
+          total: totals.total,
+          paidAmount: paidFinal,
+          changeAmount: changeFinal,
+        },
+        currentState.receiptSettings
+      );
+
+      const saleId = `s-${nextInv}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const saleRecord: SaleRecord = {
+        id: saleId,
+        invoiceNumber: nextInv,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        paymentMode,
+        customerId: customer?.id,
+        customerName: customer?.name,
+        items: validLines.map((i) => ({
+          productId: i.productId,
+          name: i.name,
+          qty: i.qty,
+          price: i.price,
+          cost: i.cost,
+          lineTotal: roundMoney(i.price * i.qty),
+          lineProfit: roundMoney((i.price - i.cost) * i.qty),
+        })),
+        subtotal: totals.subtotal,
+        discount: totals.discount,
+        total: totals.total,
+        totalCost: totals.totalCost,
+        netProfit: totals.netProfit,
+        paidAmount: paidFinal,
+        changeAmount: changeFinal,
+        cashierRole: role,
+        ...currencySnapshot,
+      };
+
+      const qtyByProductId = new Map<string, number>();
+      for (const line of validLines) {
+        qtyByProductId.set(
+          line.productId,
+          (qtyByProductId.get(line.productId) || 0) + line.qty
+        );
+      }
+
+      const updatedProducts = currentState.products.map((p) => {
+        const deduct = qtyByProductId.get(p.id);
+        return deduct
+          ? { ...p, stock: Math.max(0, p.stock - deduct), updatedAt: nowIso }
+          : p;
       });
       const updatedCustomers =
         paymentMode === 'credit' && customer
-          ? prev.customers.map((c) =>
-              c.id === customer.id ? { ...c, debt: roundMoney(c.debt + totals.total) } : c
+          ? currentState.customers.map((c) =>
+              c.id === customer!.id
+                ? { ...c, debt: roundMoney(c.debt + totals.total), updatedAt: nowIso }
+                : c
             )
-          : prev.customers;
+          : currentState.customers;
 
       const auditEntry = appendAudit(
-        prev,
+        currentState,
         role,
         paymentMode === 'cash' ? 'فاتورة بيع نقدي' : 'فاتورة بيع آجل',
-        `إصدار الفاتورة #${saleRecord.invoiceNumber} بقيمة ${totals.total.toFixed(2)} ${prev.receiptSettings.currency}${customer ? ` للعميل ${customer.name}` : ''}`
+        `إصدار الفاتورة #${saleRecord.invoiceNumber} بقيمة ${totals.total.toFixed(
+          currencySnapshot.primaryDecimals
+        )} ${currencySnapshot.currency}${customer ? ` للعميل ${customer.name}` : ''}`
       );
 
-      return {
-        ...prev,
+      const nextState: PosAppState = {
+        ...currentState,
         products: updatedProducts,
         customers: updatedCustomers,
-        sales: [saleRecord, ...prev.sales],
-        auditLogs: [auditEntry, ...prev.auditLogs].slice(0, 120),
-        nextInvoiceNumber: prev.nextInvoiceNumber + 1,
+        sales: [saleRecord, ...currentState.sales],
+        auditLogs: [auditEntry, ...currentState.auditLogs].slice(0, 200),
+        nextInvoiceNumber: nextInv + 1,
+        updatedAt: nowIso,
       };
-    });
 
-    setLastCompletedSale(saleRecord);
-    setReceiptPreviewSale(saleRecord);
-    handleClearCart();
-    setPaymentMode('cash');
-    setSelectedCustomerId('');
-    notify(`تم إصدار الفاتورة #${saleRecord.invoiceNumber} بنجاح`, 'success');
+      // Synchronously persist to local storage BEFORE async print/cloud sync to survive crashes mid-checkout
+      latestStateRef.current = nextState;
+      const saveRes = savePosStateLocal(nextState, (errMsg) => notify(errMsg, 'error'));
+      if (!saveRes.ok && saveRes.error) {
+        notify(saveRes.error, 'error');
+      }
+      setState(nextState);
 
-    // Auto-print & open drawer via Electron ESC/POS or Windows Silent Spooler
-    if (state.receiptSettings.printer?.autoPrintOnSale && window.desktopAPI?.printReceipt) {
-      const pr = state.receiptSettings.printer;
-      window.desktopAPI
-        .printReceipt({
-          mode: pr.mode,
-          template: state.receiptSettings.template,
-          printerName: pr.printerName,
-          host: pr.networkHost,
-          port: pr.networkPort,
-          autoCut: pr.autoCut,
-          openDrawer: pr.openDrawerOnCash && saleRecord.paymentMode === 'cash',
-          settings: state.receiptSettings,
-          sale: saleRecord,
-        })
-        .catch(() => {});
+      setLastCompletedSale(saleRecord);
+      setReceiptPreviewSale(saleRecord);
+      handleClearCart();
+      setPaymentMode('cash');
+      setSelectedCustomerId('');
+      notify(`تم إصدار الفاتورة #${saleRecord.invoiceNumber} بنجاح`, 'success');
+
+      // Auto-print & open drawer via Electron ESC/POS or Windows Silent Spooler
+      if (currentState.receiptSettings.printer?.autoPrintOnSale && window.desktopAPI?.printReceipt) {
+        const pr = currentState.receiptSettings.printer;
+        window.desktopAPI
+          .printReceipt({
+            mode: pr.mode,
+            template: currentState.receiptSettings.template,
+            printerName: pr.printerName,
+            host: pr.networkHost,
+            port: pr.networkPort,
+            autoCut: pr.autoCut,
+            openDrawer: pr.openDrawerOnCash && saleRecord.paymentMode === 'cash',
+            settings: currentState.receiptSettings,
+            sale: saleRecord,
+          })
+          .catch((err) => {
+            notify(err instanceof Error ? err.message : 'تعذرت الطباعة التلقائية', 'error');
+          });
+      }
+    } finally {
+      if (checkoutUnlockTimerRef.current) window.clearTimeout(checkoutUnlockTimerRef.current);
+      checkoutUnlockTimerRef.current = window.setTimeout(() => {
+        isCheckingOutRef.current = false;
+      }, 250);
     }
   };
+
+  // Owner-only idempotent refund / return handler (restores inventory & adjusts credit customer debt)
+  const handleRefundSale = useCallback(
+    (saleId: string, reason: string) => {
+      if (role !== 'owner') {
+        notify('صلاحية استرجاع الفواتير متاحة لمالك المحل فقط', 'error');
+        return;
+      }
+      const snapshot = latestStateRef.current || state;
+      if (!snapshot) return;
+      const existingTarget = snapshot.sales.find((s) => s.id === saleId);
+      if (!existingTarget) return;
+      if (existingTarget.status === 'refunded') {
+        notify('تم استرجاع هذه الفاتورة مسبقاً', 'info');
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const refundReason = reason.trim() || 'إرجاع فاتورة';
+      const updatedSale: SaleRecord = {
+        ...existingTarget,
+        status: 'refunded',
+        refundedAt: nowIso,
+        refundReason,
+        updatedAt: nowIso,
+      };
+
+      setState((prev) => {
+        if (!prev) return prev;
+        const target = prev.sales.find((s) => s.id === saleId);
+        if (!target || target.status === 'refunded') return prev;
+
+        const restoreByProductId = new Map<string, number>();
+        for (const item of target.items) {
+          restoreByProductId.set(
+            item.productId,
+            (restoreByProductId.get(item.productId) || 0) + Math.max(0, Math.floor(item.qty))
+          );
+        }
+
+        const products = prev.products.map((p) => {
+          const qtyToAdd = restoreByProductId.get(p.id);
+          return qtyToAdd
+            ? { ...p, stock: Math.max(0, p.stock + qtyToAdd), updatedAt: nowIso }
+            : p;
+        });
+
+        const customers =
+          target.paymentMode === 'credit' && target.customerId
+            ? prev.customers.map((c) =>
+                c.id === target.customerId
+                  ? {
+                      ...c,
+                      debt: roundMoney(Math.max(0, c.debt - target.total)),
+                      updatedAt: nowIso,
+                    }
+                  : c
+              )
+            : prev.customers;
+
+        const audit = appendAudit(
+          prev,
+          'owner',
+          'استرجاع فاتورة',
+          `استرجاع الفاتورة #${target.invoiceNumber} بقيمة ${target.total.toFixed(
+            target.primaryDecimals ?? prev.receiptSettings.primaryDecimals ?? 2
+          )} ${target.currency || prev.receiptSettings.currency} — السبب: ${refundReason}`
+        );
+
+        return {
+          ...prev,
+          products,
+          customers,
+          sales: prev.sales.map((s) => (s.id === saleId ? updatedSale : s)),
+          auditLogs: [audit, ...prev.auditLogs].slice(0, 200),
+          updatedAt: nowIso,
+        };
+      });
+
+      setLastCompletedSale((prev) => (prev?.id === saleId ? updatedSale : prev));
+      setReceiptPreviewSale((prev) => (prev?.id === saleId ? updatedSale : prev));
+      notify(`تم استرجاع الفاتورة #${updatedSale.invoiceNumber} وإعادة الكميات للمخزون`, 'success');
+    },
+    [role, state, appendAudit, notify]
+  );
 
   // Multi-user Auth & Staff Account Handlers
   const fetchUsers = useCallback(async (token: string) => {
@@ -748,6 +1006,19 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) return data.error || 'تعذر تغيير كلمة المرور';
+      if (typeof data.token === 'string' && data.token) {
+        setOwnerToken(data.token);
+      }
+      setState((prev) => {
+        if (!prev) return prev;
+        const audit = appendAudit(
+          prev,
+          currentUser?.role || role,
+          'تغيير كلمة المرور',
+          `تحديث كلمة مرور الحساب: ${currentUser?.displayName || currentUser?.username || 'مستخدم'}`
+        );
+        return { ...prev, auditLogs: [audit, ...prev.auditLogs].slice(0, 200) };
+      });
       notify('تم تحديث كلمة المرور بنجاح', 'success');
       return null;
     } catch {
@@ -784,6 +1055,16 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) return data.error || 'تعذر إضافة الحساب';
       setUsers((prev) => [...prev, data.user as UserProfile]);
+      setState((prev) => {
+        if (!prev) return prev;
+        const audit = appendAudit(
+          prev,
+          'owner',
+          'إضافة مستخدم',
+          `إنشاء حساب ${data.user.role === 'owner' ? 'مالك' : 'كاشير'}: ${data.user.displayName}`
+        );
+        return { ...prev, auditLogs: [audit, ...prev.auditLogs].slice(0, 200) };
+      });
       notify(`تم إنشاء حساب: ${data.user.displayName}`, 'success');
       return null;
     } catch {
@@ -813,6 +1094,20 @@ export default function App() {
         setCurrentUser(updated);
         setRole(updated.role);
       }
+      setState((prev) => {
+        if (!prev) return prev;
+        const changes: string[] = [];
+        if (payload.role) changes.push(`الصلاحية: ${payload.role === 'owner' ? 'مالك' : 'كاشير'}`);
+        if (typeof payload.active === 'boolean') changes.push(payload.active ? 'تفعيل' : 'تعطيل');
+        if (payload.newPassword) changes.push('إعادة تعيين كلمة المرور');
+        const audit = appendAudit(
+          prev,
+          'owner',
+          'تعديل حساب مستخدم',
+          `تحديث حساب ${updated.displayName}${changes.length ? ` (${changes.join('، ')})` : ''}`
+        );
+        return { ...prev, auditLogs: [audit, ...prev.auditLogs].slice(0, 200) };
+      });
       notify('تم تحديث بيانات الحساب', 'success');
       return null;
     } catch {
@@ -823,6 +1118,7 @@ export default function App() {
   const handleDeleteUser = async (id: string): Promise<string | null> => {
     if (!ownerToken) return 'يرجى تسجيل الدخول';
     try {
+      const removedName = users.find((u) => u.id === id)?.displayName || id;
       const res = await fetch(`/api/users/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${ownerToken}` },
@@ -830,6 +1126,11 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) return data.error || 'تعذر حذف الحساب';
       setUsers((prev) => prev.filter((u) => u.id !== id));
+      setState((prev) => {
+        if (!prev) return prev;
+        const audit = appendAudit(prev, 'owner', 'حذف مستخدم', `حذف حساب: ${removedName}`);
+        return { ...prev, auditLogs: [audit, ...prev.auditLogs].slice(0, 200) };
+      });
       if (currentUser?.id === id) {
         handleLogout();
       }
@@ -855,7 +1156,18 @@ export default function App() {
         notify(data.error || 'فشل التفعيل', 'error');
         return;
       }
-      setLicense(data.license as LicenseStatus);
+      const nextLicense = data.license as LicenseStatus;
+      setLicense(nextLicense);
+      setState((prev) => {
+        if (!prev) return prev;
+        const audit = appendAudit(
+          prev,
+          role,
+          'تفعيل ترخيص',
+          `تفعيل باقة ${nextLicense.plan || 'مدفوعة'} للجهاز ${prev.deviceId}`
+        );
+        return { ...prev, auditLogs: [audit, ...prev.auditLogs].slice(0, 200) };
+      });
       notify('تم تفعيل الترخيص بنجاح!', 'success');
     } catch {
       notify('تعذر الاتصال بخادم التحقق من التراخيص', 'error');
@@ -863,28 +1175,44 @@ export default function App() {
   };
 
   // Inventory CRUD & CSV
-  const handleSaveProduct = (product: Product) => {
+  const handleSaveProduct = (product: Product, adjustmentReason?: string) => {
+    const nowIso = new Date().toISOString();
+    const stampedProduct: Product = { ...product, updatedAt: nowIso };
     setState((prev) => {
       if (!prev) return prev;
-      const exists = prev.products.some((p) => p.id === product.id);
-      const products = exists
-        ? prev.products.map((p) => (p.id === product.id ? product : p))
-        : [product, ...prev.products];
+      const existing = prev.products.find((p) => p.id === stampedProduct.id);
+      const products = existing
+        ? prev.products.map((p) => (p.id === stampedProduct.id ? stampedProduct : p))
+        : [stampedProduct, ...prev.products];
+      const stockDetail =
+        existing && existing.stock !== stampedProduct.stock
+          ? ` — الكمية: ${existing.stock} ← ${stampedProduct.stock}${adjustmentReason ? ` (${adjustmentReason})` : ''}`
+          : '';
       const audit = appendAudit(
         prev,
         'owner',
-        exists ? 'تعديل صنف' : 'إضافة صنف',
-        `${product.name} — سعر البيع: ${product.price.toFixed(2)} ${prev.receiptSettings.currency}`
+        existing ? (existing.stock !== stampedProduct.stock ? 'تعديل مخزون وصنف' : 'تعديل صنف') : 'إضافة صنف',
+        `${stampedProduct.name} — سعر البيع: ${stampedProduct.price.toFixed(2)} ${prev.receiptSettings.currency}${stockDetail}`
       );
-      return { ...prev, products, auditLogs: [audit, ...prev.auditLogs].slice(0, 120) };
+      return {
+        ...prev,
+        products,
+        auditLogs: [audit, ...prev.auditLogs].slice(0, 200),
+        updatedAt: nowIso,
+      };
     });
     notify('تم حفظ بيانات الصنف', 'success');
   };
 
   const handleDeleteProduct = (productId: string) => {
+    const nowIso = new Date().toISOString();
     setState((prev) => {
       if (!prev) return prev;
       const target = prev.products.find((p) => p.id === productId);
+      const prevDeletes = prev.pendingDeletes?.products || [];
+      const nextDeletes = prevDeletes.includes(productId)
+        ? prevDeletes
+        : [...prevDeletes, productId];
       const audit = appendAudit(
         prev,
         'owner',
@@ -894,7 +1222,9 @@ export default function App() {
       return {
         ...prev,
         products: prev.products.filter((p) => p.id !== productId),
-        auditLogs: [audit, ...prev.auditLogs].slice(0, 120),
+        pendingDeletes: { ...prev.pendingDeletes, products: nextDeletes },
+        auditLogs: [audit, ...prev.auditLogs].slice(0, 200),
+        updatedAt: nowIso,
       };
     });
     notify('تم حذف الصنف من المخزون', 'info');
@@ -918,45 +1248,67 @@ export default function App() {
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result !== 'string') return;
-      const { products, errors } = parseProductsCsv(reader.result);
+      const existing = latestStateRef.current?.products || state?.products || [];
+      const { products, errors, duplicates } = parseProductsCsv(reader.result, existing);
       if (products.length === 0) {
-        notify(errors[0] || 'لم يتم العثور على أصناف صالحة في الملف', 'error');
+        const msg =
+          errors[0] ||
+          duplicates[0] ||
+          'لم يتم العثور على أصناف صالحة أو جديدة للاستيراد';
+        notify(msg, 'error');
         return;
       }
+      const nowIso = new Date().toISOString();
       setState((prev) => {
         if (!prev) return prev;
         const audit = appendAudit(
           prev,
           'owner',
           'استيراد CSV',
-          `استيراد ${products.length} صنف جديد للمخزون`
+          `استيراد ${products.length} صنف جديد (تخطي ${duplicates.length} مكرر / ${errors.length} خطأ)`
         );
         return {
           ...prev,
           products: [...products, ...prev.products],
-          auditLogs: [audit, ...prev.auditLogs].slice(0, 120),
+          auditLogs: [audit, ...prev.auditLogs].slice(0, 200),
+          updatedAt: nowIso,
         };
       });
-      notify(`تم استيراد ${products.length} صنف بنجاح`, 'success');
+      const details: string[] = [];
+      if (duplicates.length > 0) details.push(`${duplicates.length} مكرر`);
+      if (errors.length > 0) details.push(`${errors.length} صف غير صالح`);
+      notify(
+        details.length > 0
+          ? `تم استيراد ${products.length} صنف (تم تخطي: ${details.join('، ')})`
+          : `تم استيراد ${products.length} صنف بنجاح`,
+        details.length > 0 ? 'info' : 'success'
+      );
+    };
+    reader.onerror = () => {
+      notify('تعذر قراءة ملف CSV', 'error');
     };
     reader.readAsText(file, 'utf-8');
   };
 
   // Customers & Debts
   const handleSaveCustomer = (customer: Customer) => {
+    const nowIso = new Date().toISOString();
+    const stampedCustomer: Customer = { ...customer, updatedAt: nowIso };
     setState((prev) => {
       if (!prev) return prev;
-      const audit = appendAudit(prev, role, 'إضافة عميل', `إضافة العميل: ${customer.name}`);
+      const audit = appendAudit(prev, role, 'إضافة عميل', `إضافة العميل: ${stampedCustomer.name}`);
       return {
         ...prev,
-        customers: [customer, ...prev.customers],
-        auditLogs: [audit, ...prev.auditLogs].slice(0, 120),
+        customers: [stampedCustomer, ...prev.customers],
+        auditLogs: [audit, ...prev.auditLogs].slice(0, 200),
+        updatedAt: nowIso,
       };
     });
     notify('تمت إضافة العميل بنجاح', 'success');
   };
 
   const handleConfirmDebtPayment = (customerId: string, amount: number, note: string) => {
+    const nowIso = new Date().toISOString();
     setState((prev) => {
       if (!prev) return prev;
       const target = prev.customers.find((c) => c.id === customerId);
@@ -966,8 +1318,9 @@ export default function App() {
         return {
           ...c,
           debt: newDebt,
+          updatedAt: nowIso,
           payments: [
-            { id: `pay-${Date.now()}`, amount, date: new Date().toISOString(), note },
+            { id: `pay-${Date.now()}`, amount, date: nowIso, note },
             ...c.payments,
           ],
         };
@@ -978,29 +1331,39 @@ export default function App() {
         'سداد دين عميل',
         `سداد ${amount.toFixed(2)} ${prev.receiptSettings.currency} من العميل ${target?.name || ''}`
       );
-      return { ...prev, customers, auditLogs: [audit, ...prev.auditLogs].slice(0, 120) };
+      return {
+        ...prev,
+        customers,
+        auditLogs: [audit, ...prev.auditLogs].slice(0, 200),
+        updatedAt: nowIso,
+      };
     });
     notify('تم تسجيل دفعة السداد وتحديث رصيد العميل', 'success');
   };
 
-  // Shift handover
-  const salesKpis = useMemo(() => computeSalesKpis(state?.sales ?? []), [state?.sales]);
+  // Shift handover (strictly scoped to invoices since the latest closed shift)
+  const shiftWindow = useMemo(
+    () => computeShiftWindowSales(state?.sales ?? [], state?.shifts ?? []),
+    [state?.sales, state?.shifts]
+  );
 
   const handleCloseShift = (payload: { openingCash: number; actualCash: number; note: string }) => {
     const { expectedCash, variance } = calculateShiftReconciliation(
       payload.openingCash,
-      salesKpis.cashSales,
+      shiftWindow.cashSales,
       payload.actualCash
     );
     setState((prev) => {
       if (!prev) return prev;
+      const nowIso = new Date().toISOString();
       const shift = {
-        id: `sh-${Date.now()}`,
-        openedAt: new Date(Date.now() - 8 * 3600 * 1000).toISOString(),
-        closedAt: new Date().toISOString(),
+        id: `sh-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        openedAt: shiftWindow.openedAt || nowIso,
+        closedAt: nowIso,
+        updatedAt: nowIso,
         openingCash: payload.openingCash,
-        cashSales: salesKpis.cashSales,
-        creditSales: salesKpis.creditSales,
+        cashSales: shiftWindow.cashSales,
+        creditSales: shiftWindow.creditSales,
         expectedCash,
         actualCash: payload.actualCash,
         variance,
@@ -1011,12 +1374,13 @@ export default function App() {
         prev,
         'owner',
         'تسليم وردية',
-        `إغلاق وردية — المتوقع ${expectedCash.toFixed(2)} / الفعلي ${payload.actualCash.toFixed(2)} (الفرق ${variance.toFixed(2)})`
+        `إغلاق وردية (${shiftWindow.invoiceCount} فاتورة) — المتوقع ${expectedCash.toFixed(2)} / الفعلي ${payload.actualCash.toFixed(2)} (الفرق ${variance.toFixed(2)})`
       );
       return {
         ...prev,
         shifts: [shift, ...prev.shifts],
-        auditLogs: [audit, ...prev.auditLogs].slice(0, 120),
+        auditLogs: [audit, ...prev.auditLogs].slice(0, 200),
+        updatedAt: nowIso,
       };
     });
     notify('تم تسجيل تسليم الوردية بنجاح', 'success');
@@ -1030,6 +1394,16 @@ export default function App() {
       JSON.stringify(state, null, 2),
       'application/json'
     );
+    setState((prev) => {
+      if (!prev) return prev;
+      const audit = appendAudit(
+        prev,
+        'owner',
+        'تصدير نسخة احتياطية',
+        `تصدير JSON (${prev.products.length} صنف / ${prev.sales.length} فاتورة)`
+      );
+      return { ...prev, auditLogs: [audit, ...prev.auditLogs].slice(0, 200) };
+    });
     notify('تم تنزيل النسخة الاحتياطية JSON', 'success');
   };
 
@@ -1037,16 +1411,45 @@ export default function App() {
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const parsed = JSON.parse(String(reader.result)) as PosAppState;
-        if (!parsed || !Array.isArray(parsed.products) || !Array.isArray(parsed.customers)) {
-          notify('ملف النسخة الاحتياطية غير صالح', 'error');
+        const parsed = JSON.parse(String(reader.result)) as unknown;
+        const current = latestStateRef.current || state;
+        if (!current) return;
+        const sanitized = sanitizeRestoredState(parsed, current);
+        if (!sanitized.ok) {
+          notify(sanitized.error, 'error');
           return;
         }
-        setState(parsed);
-        notify('تمت استعادة النسخة الاحتياطية بنجاح', 'success');
+        const nowIso = new Date().toISOString();
+        setState((prev) => {
+          if (!prev) return prev;
+          const audit = appendAudit(
+            prev,
+            'owner',
+            'استعادة نسخة احتياطية',
+            `استعادة ${sanitized.state.products.length} صنف و ${sanitized.state.sales.length} فاتورة${
+              sanitized.skippedCount > 0 ? ` (تجاهل ${sanitized.skippedCount} سجل تالف)` : ''
+            }`
+          );
+          return {
+            ...sanitized.state,
+            // Always preserve current hardware deviceId so licensing stays bound to this machine
+            deviceId: prev.deviceId,
+            auditLogs: [audit, ...sanitized.state.auditLogs].slice(0, 200),
+            updatedAt: nowIso,
+          };
+        });
+        notify(
+          sanitized.skippedCount > 0
+            ? `تمت الاستعادة مع تجاهل ${sanitized.skippedCount} سجل تالف والحفاظ على معرّف الجهاز`
+            : 'تمت استعادة النسخة الاحتياطية بنجاح مع الحفاظ على معرّف الجهاز',
+          sanitized.skippedCount > 0 ? 'info' : 'success'
+        );
       } catch {
         notify('تعذر قراءة ملف JSON', 'error');
       }
+    };
+    reader.onerror = () => {
+      notify('تعذر قراءة ملف النسخة الاحتياطية', 'error');
     };
     reader.readAsText(file, 'utf-8');
   };
@@ -1059,13 +1462,14 @@ export default function App() {
   };
 
   const handleResetDemoData = () => {
+    const nowIso = new Date().toISOString();
     setState((prev) => {
       if (!prev) return prev;
       const cleanAudit = appendAudit(
         prev,
         'owner',
         'تصفير البيانات التجريبية',
-        'تم بدء متجر جديد وحذف بيانات التجربة'
+        'تم بدء متجر جديد وحذف بيانات التجربة محلياً'
       );
       return {
         ...prev,
@@ -1075,12 +1479,18 @@ export default function App() {
         shifts: [],
         auditLogs: [cleanAudit],
         nextInvoiceNumber: 1,
+        updatedAt: nowIso,
       };
     });
     setCart([]);
     setLastCompletedSale(null);
     setReceiptPreviewSale(null);
-    notify('تم تصفير البيانات التجريبية — يمكنك الآن إضافة أصنافك الحقيقية', 'success');
+    notify(
+      cloudUser
+        ? 'تم تصفير البيانات المحلية (تبقى السجلات السحابية محفوظة في Firestore)'
+        : 'تم تصفير البيانات التجريبية — يمكنك الآن إضافة أصنافك الحقيقية',
+      'success'
+    );
   };
 
   const handlePrint = () => {
@@ -1171,6 +1581,11 @@ export default function App() {
             onCheckout={handleCheckout}
             onBarcodeSubmit={handleBarcodeSubmit}
             currency={state.receiptSettings.currency}
+            primaryDecimals={state.receiptSettings.primaryDecimals}
+            secondaryCurrency={state.receiptSettings.secondaryCurrency}
+            secondaryDecimals={state.receiptSettings.secondaryDecimals}
+            exchangeRate={state.receiptSettings.exchangeRate}
+            showDualCurrency={state.receiptSettings.showDualCurrency}
             lastScannedBarcode={lastScannedBarcode}
           />
         )}
@@ -1181,6 +1596,7 @@ export default function App() {
             products={state.products}
             customers={state.customers}
             currency={state.receiptSettings.currency}
+            primaryDecimals={state.receiptSettings.primaryDecimals ?? 2}
             shopName={state.receiptSettings.shopName}
             onAddProduct={() => {
               setEditingProduct(null);
@@ -1220,6 +1636,9 @@ export default function App() {
             shifts={state.shifts}
             auditLogs={state.auditLogs}
             currency={state.receiptSettings.currency}
+            primaryDecimals={state.receiptSettings.primaryDecimals ?? 2}
+            currentShiftCashSales={shiftWindow.cashSales}
+            currentShiftInvoiceCount={shiftWindow.invoiceCount}
             onUnlockOwner={() => {
               setAccountModalMode('login');
               setAccountModalOpen(true);
@@ -1229,6 +1648,7 @@ export default function App() {
               setAccountModalOpen(true);
             }}
             onOpenShiftModal={() => setShiftModalOpen(true)}
+            onPreviewSale={(sale) => setReceiptPreviewSale(sale)}
             onExportJsonBackup={handleExportJsonBackup}
             onImportJsonBackup={handleImportJsonBackup}
             onResetDemoData={handleResetDemoData}
@@ -1292,6 +1712,7 @@ export default function App() {
       {productModalOpen && (
         <ProductModal
           product={editingProduct}
+          existingProducts={state.products}
           onClose={() => {
             setProductModalOpen(false);
             setEditingProduct(null);
@@ -1311,6 +1732,7 @@ export default function App() {
         <DebtPaymentModal
           customer={paymentCustomer}
           currency={state.receiptSettings.currency}
+          primaryDecimals={state.receiptSettings.primaryDecimals ?? 2}
           onClose={() => setPaymentCustomer(null)}
           onConfirmPayment={handleConfirmDebtPayment}
         />
@@ -1318,9 +1740,10 @@ export default function App() {
 
       {shiftModalOpen && (
         <ShiftHandoverModal
-          cashSales={salesKpis.cashSales}
-          creditSales={salesKpis.creditSales}
+          cashSales={shiftWindow.cashSales}
+          creditSales={shiftWindow.creditSales}
           currency={state.receiptSettings.currency}
+          primaryDecimals={state.receiptSettings.primaryDecimals ?? 2}
           onClose={() => setShiftModalOpen(false)}
           onCloseShift={handleCloseShift}
         />
@@ -1330,6 +1753,8 @@ export default function App() {
         <SaleReceiptModal
           sale={receiptPreviewSale}
           settings={state.receiptSettings}
+          isOwner={role === 'owner'}
+          onRefundSale={handleRefundSale}
           onClose={() => setReceiptPreviewSale(null)}
           onPrint={handlePrint}
         />

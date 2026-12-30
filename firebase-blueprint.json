@@ -47,6 +47,22 @@
         "nextInvoiceNumber": {
           "type": "number"
         },
+        "primaryDecimals": {
+          "type": "number"
+        },
+        "secondaryCurrency": {
+          "type": "string",
+          "maxLength": 12
+        },
+        "secondaryDecimals": {
+          "type": "number"
+        },
+        "exchangeRate": {
+          "type": "number"
+        },
+        "showDualCurrency": {
+          "type": "boolean"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -255,6 +271,38 @@
         "cashierRole": {
           "type": "string",
           "enum": ["cashier", "owner"]
+        },
+        "currency": {
+          "type": "string",
+          "maxLength": 12
+        },
+        "primaryDecimals": {
+          "type": "number"
+        },
+        "secondaryCurrency": {
+          "type": "string",
+          "maxLength": 12
+        },
+        "secondaryDecimals": {
+          "type": "number"
+        },
+        "exchangeRate": {
+          "type": "number"
+        },
+        "secondarySubtotal": {
+          "type": "number"
+        },
+        "secondaryDiscount": {
+          "type": "number"
+        },
+        "secondaryTotal": {
+          "type": "number"
+        },
+        "secondaryPaidAmount": {
+          "type": "number"
+        },
+        "secondaryChangeAmount": {
+          "type": "number"
         },
         "createdAt": {
           "type": "string",

@@ -27,6 +27,7 @@ export interface Product {
   minStock: number;
   unit: string;
   expiryDate?: string; // YYYY-MM-DD
+  updatedAt?: string;
 }
 
 export interface CartItem {
@@ -54,6 +55,7 @@ export interface Customer {
   creditLimit: number;
   notes?: string;
   payments: CustomerPayment[];
+  updatedAt?: string;
 }
 
 export interface SaleItem {
@@ -82,6 +84,21 @@ export interface SaleRecord {
   paidAmount: number;
   changeAmount: number;
   cashierRole: StoreRole;
+  /** Historical currency & exchange rate snapshot captured at checkout time */
+  currency?: string;
+  primaryDecimals?: number;
+  secondaryCurrency?: string;
+  secondaryDecimals?: number;
+  exchangeRate?: number;
+  secondarySubtotal?: number;
+  secondaryDiscount?: number;
+  secondaryTotal?: number;
+  secondaryPaidAmount?: number;
+  secondaryChangeAmount?: number;
+  status?: 'completed' | 'refunded';
+  refundedAt?: string;
+  refundReason?: string;
+  updatedAt?: string;
 }
 
 export interface ShiftRecord {
@@ -96,6 +113,7 @@ export interface ShiftRecord {
   variance: number;
   note: string;
   closedBy: string;
+  updatedAt?: string;
 }
 
 export interface AuditLogEntry {
@@ -118,6 +136,11 @@ export interface ReceiptSettings {
   showQr: boolean;
   taxNumber: string;
   currency: string;
+  primaryDecimals?: number;
+  secondaryCurrency?: string;
+  secondaryDecimals?: number;
+  exchangeRate?: number;
+  showDualCurrency?: boolean;
   printer?: PrinterSettings;
 }
 
@@ -165,6 +188,13 @@ export interface VendorConfig {
   licenseServerUrl: string;
 }
 
+export interface PendingCloudDeletes {
+  products?: string[];
+  customers?: string[];
+  sales?: string[];
+  shifts?: string[];
+}
+
 export interface PosAppState {
   products: Product[];
   customers: Customer[];
@@ -175,4 +205,6 @@ export interface PosAppState {
   theme: ThemeMode;
   deviceId: string;
   nextInvoiceNumber: number;
+  updatedAt?: string;
+  pendingDeletes?: PendingCloudDeletes;
 }

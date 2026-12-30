@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Plus,
   Download,
@@ -15,13 +15,14 @@ import {
   Users,
 } from 'lucide-react';
 import type { Customer, Product, StoreRole } from '../types/pos';
-import { buildWhatsAppUrl, formatCurrency, isCustomerOverLimit } from '../utils/posMath';
+import { buildWhatsAppUrl, formatCurrency, isCustomerOverLimit, roundMoney } from '../utils/posMath';
 
 interface InventoryTabProps {
   role: StoreRole;
   products: Product[];
   customers: Customer[];
   currency: string;
+  primaryDecimals?: number;
   shopName: string;
   onAddProduct: () => void;
   onEditProduct: (product: Product) => void;
@@ -38,6 +39,7 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
   products,
   customers,
   currency,
+  primaryDecimals = 2,
   shopName,
   onAddProduct,
   onEditProduct,
@@ -51,20 +53,39 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
   const isOwner = role === 'owner';
   const [search, setSearch] = useState('');
   const [subView, setSubView] = useState<'products' | 'debts'>('products');
+  const [productLimit, setProductLimit] = useState(50);
+  const [customerLimit, setCustomerLimit] = useState(48);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const visibleProducts = products.filter((p) => {
+  const visibleProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      p.name.toLowerCase().includes(q) ||
-      p.barcode.toLowerCase().includes(q) ||
-      p.category.toLowerCase().includes(q)
+    if (!q) return products;
+    return products.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.barcode.toLowerCase().includes(q) ||
+        p.category.toLowerCase().includes(q)
     );
-  });
+  }, [products, search]);
 
-  const totalDebt = customers.reduce((sum, c) => sum + c.debt, 0);
-  const overLimitCount = customers.filter(isCustomerOverLimit).length;
+  const displayedProducts = useMemo(
+    () => visibleProducts.slice(0, productLimit),
+    [visibleProducts, productLimit]
+  );
+
+  const displayedCustomers = useMemo(
+    () => customers.slice(0, customerLimit),
+    [customers, customerLimit]
+  );
+
+  const totalDebt = useMemo(
+    () => roundMoney(customers.reduce((sum, c) => sum + c.debt, 0)),
+    [customers]
+  );
+  const overLimitCount = useMemo(
+    () => customers.filter(isCustomerOverLimit).length,
+    [customers]
+  );
 
   return (
     <section id="tab-inventory" aria-label="المخزون والديون" className="space-y-5">
@@ -184,7 +205,10 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
               <input
                 type="text"
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setProductLimit(50);
+                }}
                 placeholder="بحث في المخزون..."
                 className="pos-input w-full rounded-xl pr-10 pl-3 py-2 text-sm font-semibold"
               />
@@ -217,9 +241,9 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {visibleProducts.map((p) => {
+                {displayedProducts.map((p) => {
                   const low = p.stock <= p.minStock;
-                  const margin = p.price - p.cost;
+                  const margin = roundMoney(p.price - p.cost);
                   return (
                     <tr
                       key={p.id}
@@ -243,16 +267,16 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
                         </span>
                       </td>
                       <td className="py-3 px-3 text-center font-extrabold tabular-nums" style={{ color: 'var(--accent)' }}>
-                        {formatCurrency(p.price, currency)}
+                        {formatCurrency(p.price, currency, primaryDecimals)}
                       </td>
                       {isOwner && (
                         <td className="py-3 px-3 text-center tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-                          {formatCurrency(p.cost, currency)}
+                          {formatCurrency(p.cost, currency, primaryDecimals)}
                         </td>
                       )}
                       {isOwner && (
                         <td className="py-3 px-3 text-center font-bold tabular-nums" style={{ color: 'var(--success)' }}>
-                          {formatCurrency(margin, currency)}
+                          {formatCurrency(margin, currency, primaryDecimals)}
                         </td>
                       )}
                       <td className="py-3 px-3 text-center">
@@ -306,6 +330,17 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
               </tbody>
             </table>
           </div>
+          {visibleProducts.length > productLimit && (
+            <div className="p-3 border-t flex justify-center" style={{ borderColor: 'var(--border-color)' }}>
+              <button
+                type="button"
+                onClick={() => setProductLimit((prev) => prev + 50)}
+                className="btn-surface rounded-xl px-5 py-2 text-xs font-bold cursor-pointer"
+              >
+                عرض المزيد ({visibleProducts.length - productLimit} صنف متبقي)
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -318,7 +353,7 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
                 إجمالي الديون المستحقة
               </div>
               <div className="text-2xl font-extrabold mt-1 tabular-nums" style={{ color: 'var(--accent)' }}>
-                {formatCurrency(totalDebt, currency)}
+                {formatCurrency(totalDebt, currency, primaryDecimals)}
               </div>
             </div>
             <div className="pos-surface rounded-2xl p-4">
@@ -343,14 +378,14 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {customers.map((customer) => {
+            {displayedCustomers.map((customer) => {
               const over = isCustomerOverLimit(customer);
               const pct =
                 customer.creditLimit > 0
                   ? Math.min(100, Math.round((customer.debt / customer.creditLimit) * 100))
                   : 0;
 
-              const statementMsg = `مرحباً ${customer.name}،\nنذكركم بكشف حسابكم لدى ${shopName}:\nالرصيد المستحق حالياً: ${formatCurrency(customer.debt, currency)}\nالسقف الائتماني: ${formatCurrency(customer.creditLimit, currency)}\nشاكرين تعاملكم معنا.`;
+              const statementMsg = `مرحباً ${customer.name}،\nنذكركم بكشف حسابكم لدى ${shopName}:\nالرصيد المستحق حالياً: ${formatCurrency(customer.debt, currency, primaryDecimals)}\nالسقف الائتماني: ${formatCurrency(customer.creditLimit, currency, primaryDecimals)}\nشاكرين تعاملكم معنا.`;
               const waUrl = buildWhatsAppUrl(customer.phone, statementMsg);
 
               return (
@@ -405,7 +440,7 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
                           className="text-lg font-extrabold tabular-nums"
                           style={{ color: over ? 'var(--danger)' : 'var(--accent)' }}
                         >
-                          {formatCurrency(customer.debt, currency)}
+                          {formatCurrency(customer.debt, currency, primaryDecimals)}
                         </div>
                       </div>
                       <div>
@@ -413,7 +448,7 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
                           السقف الائتماني
                         </div>
                         <div className="text-lg font-extrabold tabular-nums">
-                          {formatCurrency(customer.creditLimit, currency)}
+                          {formatCurrency(customer.creditLimit, currency, primaryDecimals)}
                         </div>
                       </div>
                       <div className="col-span-2 pt-1">
@@ -439,7 +474,7 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
                       <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
                         آخر سداد:{' '}
                         <span className="font-bold tabular-nums" style={{ color: 'var(--success)' }}>
-                          {formatCurrency(customer.payments[0].amount, currency)}
+                          {formatCurrency(customer.payments[0].amount, currency, primaryDecimals)}
                         </span>{' '}
                         — {customer.payments[0].note}
                       </div>
@@ -471,6 +506,17 @@ export const InventoryTab: React.FC<InventoryTabProps> = ({
               );
             })}
           </div>
+          {customers.length > customerLimit && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={() => setCustomerLimit((prev) => prev + 48)}
+                className="btn-surface rounded-xl px-5 py-2 text-xs font-bold cursor-pointer"
+              >
+                عرض المزيد ({customers.length - customerLimit} عميل متبقي)
+              </button>
+            </div>
+          )}
         </div>
       )}
     </section>

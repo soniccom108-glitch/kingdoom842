@@ -25,9 +25,13 @@ interface ReportsTabProps {
   shifts: ShiftRecord[];
   auditLogs: AuditLogEntry[];
   currency: string;
+  primaryDecimals?: number;
+  currentShiftCashSales?: number;
+  currentShiftInvoiceCount?: number;
   onUnlockOwner: () => void;
   onOpenPasswordChange: () => void;
   onOpenShiftModal: () => void;
+  onPreviewSale?: (sale: SaleRecord) => void;
   onExportJsonBackup: () => void;
   onImportJsonBackup: (file: File) => void;
   onResetDemoData: () => void;
@@ -59,9 +63,13 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
   shifts,
   auditLogs,
   currency,
+  primaryDecimals = 2,
+  currentShiftCashSales,
+  currentShiftInvoiceCount,
   onUnlockOwner,
   onOpenPasswordChange,
   onOpenShiftModal,
+  onPreviewSale,
   onExportJsonBackup,
   onImportJsonBackup,
   onResetDemoData,
@@ -74,9 +82,20 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
 }) => {
   const backupFileRef = useRef<HTMLInputElement>(null);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [profitLimit, setProfitLimit] = useState(50);
+  const [recentSalesLimit, setRecentSalesLimit] = useState(20);
 
   const kpis = useMemo(() => computeSalesKpis(sales), [sales]);
   const alerts = useMemo(() => getStockAlerts(products), [products]);
+  const drawerCash = currentShiftCashSales ?? kpis.cashSales;
+  const displayedProfitRows = useMemo(
+    () => kpis.profitByItem.slice(0, profitLimit),
+    [kpis.profitByItem, profitLimit]
+  );
+  const displayedSales = useMemo(
+    () => sales.slice(0, recentSalesLimit),
+    [sales, recentSalesLimit]
+  );
 
   if (role !== 'owner') {
     return (
@@ -217,9 +236,9 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
         <div className="pos-surface rounded-2xl p-5 flex items-center justify-between gap-3">
           <div>
             <p className="text-xs font-bold" style={{ color: 'var(--text-secondary)' }}>إجمالي المبيعات</p>
-            <p className="text-2xl font-extrabold mt-1 tabular-nums">{formatCurrency(kpis.totalSales, currency)}</p>
+            <p className="text-2xl font-extrabold mt-1 tabular-nums">{formatCurrency(kpis.totalSales, currency, primaryDecimals)}</p>
             <p className="text-[11px] mt-1 tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-              آجل: {formatCurrency(kpis.creditSales, currency)}
+              آجل: {formatCurrency(kpis.creditSales, currency, primaryDecimals)}
             </p>
           </div>
           <div className="h-12 w-12 rounded-xl flex items-center justify-center" style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}>
@@ -231,7 +250,7 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
           <div>
             <p className="text-xs font-bold" style={{ color: 'var(--text-secondary)' }}>صافي الربح</p>
             <p className="text-2xl font-extrabold mt-1 tabular-nums" style={{ color: 'var(--success)' }}>
-              {formatCurrency(kpis.totalProfit, currency)}
+              {formatCurrency(kpis.totalProfit, currency, primaryDecimals)}
             </p>
             <p className="text-[11px] mt-1" style={{ color: 'var(--text-secondary)' }}>
               بعد خصم التكلفة والخصومات
@@ -261,10 +280,12 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
           <div>
             <p className="text-xs font-bold" style={{ color: 'var(--text-secondary)' }}>النقد في الدرج</p>
             <p className="text-2xl font-extrabold mt-1 tabular-nums">
-              {formatCurrency(kpis.cashSales, currency)}
+              {formatCurrency(drawerCash, currency, primaryDecimals)}
             </p>
             <p className="text-[11px] mt-1" style={{ color: 'var(--text-secondary)' }}>
-              مبيعات نقدية خلال الوردية
+              {typeof currentShiftInvoiceCount === 'number'
+                ? `نقد الوردية المفتوحة (${currentShiftInvoiceCount} فاتورة)`
+                : 'مبيعات نقدية خلال الوردية'}
             </p>
           </div>
           <div className="h-12 w-12 rounded-xl flex items-center justify-center" style={{ backgroundColor: 'var(--warning-soft)', color: 'var(--warning)' }}>
@@ -300,14 +321,14 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  kpis.profitByItem.map((row) => (
+                  displayedProfitRows.map((row) => (
                     <tr key={row.productId} className="border-b hover:bg-[var(--bg-surface-hover)]" style={{ borderColor: 'var(--border-color)' }}>
                       <td className="py-2.5 px-4 font-bold">{row.name}</td>
                       <td className="py-2.5 px-3 text-center tabular-nums">{row.qtySold}</td>
-                      <td className="py-2.5 px-3 text-center tabular-nums">{formatCurrency(row.revenue, currency)}</td>
-                      <td className="py-2.5 px-3 text-center tabular-nums" style={{ color: 'var(--text-secondary)' }}>{formatCurrency(row.cost, currency)}</td>
+                      <td className="py-2.5 px-3 text-center tabular-nums">{formatCurrency(row.revenue, currency, primaryDecimals)}</td>
+                      <td className="py-2.5 px-3 text-center tabular-nums" style={{ color: 'var(--text-secondary)' }}>{formatCurrency(row.cost, currency, primaryDecimals)}</td>
                       <td className="py-2.5 px-3 text-center font-extrabold tabular-nums" style={{ color: 'var(--success)' }}>
-                        {formatCurrency(row.profit, currency)}
+                        {formatCurrency(row.profit, currency, primaryDecimals)}
                       </td>
                       <td className="py-2.5 px-4 text-center font-bold tabular-nums" style={{ color: 'var(--accent)' }}>
                         {row.marginPct.toFixed(1)}%
@@ -318,6 +339,17 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
               </tbody>
             </table>
           </div>
+          {kpis.profitByItem.length > profitLimit && (
+            <div className="p-3 border-t flex justify-center" style={{ borderColor: 'var(--border-color)' }}>
+              <button
+                type="button"
+                onClick={() => setProfitLimit((prev) => prev + 50)}
+                className="btn-surface rounded-xl px-4 py-1.5 text-xs font-bold cursor-pointer"
+              >
+                عرض المزيد ({kpis.profitByItem.length - profitLimit} صنف متبقي)
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Expiry & Low Stock Alerts */}
@@ -413,10 +445,10 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
                     <span style={{ color: 'var(--text-secondary)' }}>{formatDateTimeAr(sh.closedAt)}</span>
                   </div>
                   <div className="grid grid-cols-3 gap-2 pt-1 tabular-nums">
-                    <div>المتوقع: <strong>{formatCurrency(sh.expectedCash, currency)}</strong></div>
-                    <div>الفعلي: <strong>{formatCurrency(sh.actualCash, currency)}</strong></div>
+                    <div>المتوقع: <strong>{formatCurrency(sh.expectedCash, currency, primaryDecimals)}</strong></div>
+                    <div>الفعلي: <strong>{formatCurrency(sh.actualCash, currency, primaryDecimals)}</strong></div>
                     <div style={{ color: sh.variance === 0 ? 'var(--success)' : 'var(--danger)' }}>
-                      الفرق: <strong>{sh.variance > 0 ? '+' : ''}{formatCurrency(sh.variance, currency)}</strong>
+                      الفرق: <strong>{sh.variance > 0 ? '+' : ''}{formatCurrency(sh.variance, currency, primaryDecimals)}</strong>
                     </div>
                   </div>
                   {sh.note && <div style={{ color: 'var(--text-secondary)' }}>{sh.note}</div>}
@@ -451,6 +483,78 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
           </div>
         </div>
       </div>
+      {/* Recent Invoices (Preview / Refund) */}
+      {onPreviewSale && (
+        <div className="pos-surface rounded-2xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b flex items-center justify-between" style={{ borderColor: 'var(--border-color)' }}>
+            <h3 className="font-extrabold text-base">آخر الفواتير (معاينة أو استرجاع)</h3>
+            {kpis.refundedCount > 0 && (
+              <span className="text-xs font-bold" style={{ color: 'var(--danger)' }}>
+                مسترجعة: {kpis.refundedCount} ({formatCurrency(kpis.refundedTotal, currency, primaryDecimals)})
+              </span>
+            )}
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm border-collapse min-w-[560px]">
+              <thead>
+                <tr className="text-xs font-bold border-b" style={{ backgroundColor: 'var(--bg-input)', color: 'var(--text-secondary)', borderColor: 'var(--border-color)' }}>
+                  <th className="py-2.5 px-4 text-right">رقم الفاتورة</th>
+                  <th className="py-2.5 px-3 text-center">التاريخ</th>
+                  <th className="py-2.5 px-3 text-center">النوع</th>
+                  <th className="py-2.5 px-3 text-center">الإجمالي</th>
+                  <th className="py-2.5 px-3 text-center">الحالة</th>
+                  <th className="py-2.5 px-4 text-center">إجراء</th>
+                </tr>
+              </thead>
+              <tbody>
+                {displayedSales.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-6 text-center text-sm" style={{ color: 'var(--text-secondary)' }}>
+                      لا توجد فواتير مسجلة بعد
+                    </td>
+                  </tr>
+                ) : (
+                  displayedSales.map((s) => {
+                    const isRef = s.status === 'refunded';
+                    return (
+                      <tr key={s.id} className="border-b hover:bg-[var(--bg-surface-hover)]" style={{ borderColor: 'var(--border-color)' }}>
+                        <td className="py-2.5 px-4 font-extrabold tabular-nums">#{s.invoiceNumber}</td>
+                        <td className="py-2.5 px-3 text-center text-xs" style={{ color: 'var(--text-secondary)' }}>{formatDateTimeAr(s.createdAt)}</td>
+                        <td className="py-2.5 px-3 text-center text-xs font-bold">{s.paymentMode === 'cash' ? 'نقدي' : 'آجل'}</td>
+                        <td className="py-2.5 px-3 text-center font-extrabold tabular-nums">{formatCurrency(s.total, s.currency || currency, s.primaryDecimals ?? 2)}</td>
+                        <td className="py-2.5 px-3 text-center text-xs font-bold" style={{ color: isRef ? 'var(--danger)' : 'var(--success)' }}>
+                          {isRef ? 'مسترجعة' : 'مكتملة'}
+                        </td>
+                        <td className="py-2.5 px-4 text-center">
+                          <button
+                            type="button"
+                            onClick={() => onPreviewSale(s)}
+                            className="btn-surface rounded-lg px-3 py-1 text-xs font-bold cursor-pointer"
+                          >
+                            {isRef ? 'عرض' : 'معاينة / استرجاع'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+          {sales.length > recentSalesLimit && (
+            <div className="p-3 border-t flex justify-center" style={{ borderColor: 'var(--border-color)' }}>
+              <button
+                type="button"
+                onClick={() => setRecentSalesLimit((prev) => prev + 25)}
+                className="btn-surface rounded-xl px-4 py-1.5 text-xs font-bold cursor-pointer"
+              >
+                عرض المزيد ({sales.length - recentSalesLimit} فاتورة متبقية)
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Staff Accounts Management (Owner Only) */}
       <UsersManagerCard
         users={users}

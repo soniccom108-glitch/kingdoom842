@@ -23,11 +23,19 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
+      - name: Lint Firestore security rules
+        run: npx eslint firestore.rules
+
       - name: Run unit tests
         run: |
           npx tsx --test src/utils/posMath.test.ts
+          npx tsx --test src/utils/currency.test.ts
+          npx tsx --test src/utils/cloudSync.test.ts
+          npx tsx --test firestore.rules.test.ts
           node --test desktop/license-crypto.test.cjs
           node --test desktop/auth-core.test.cjs
+          node --test desktop/database.test.cjs
+          node --test desktop/escpos.test.cjs
 
       - name: Inject public app configuration (if set in GitHub Secrets/Vars)
         env:
